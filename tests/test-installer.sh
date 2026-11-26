@@ -1031,6 +1031,8 @@ HOME="${RUNTIME_TEST_HOME}" ANSIBLE_LOCAL_TEMP="${RUNTIME_TEST_TEMP}" \
 
 # Upgrading pip in an existing system runtime must retain the shared
 # read/traverse convention without adding group or other write permission.
+SYSTEM_RUNTIME_TEST_UMASK="$(umask)"
+umask 0022
 SYSTEM_RUNTIME_TEST_HOME="${TMP_DIR}/system-runtime-test-home"
 SYSTEM_RUNTIME_TEST_TEMP="${TMP_DIR}/system-runtime-test-temp"
 mkdir -p "${SYSTEM_RUNTIME_TEST_HOME}" "${SYSTEM_RUNTIME_TEST_TEMP}"
@@ -1121,6 +1123,7 @@ for path in (root, *root.rglob("*")):
     elif path.is_file():
         assert mode & 0o004 == 0o004, f"file not user-readable: {path}"
 PY
+umask "${SYSTEM_RUNTIME_TEST_UMASK}"
 
 # Exercise the wheel-runpy self-install mechanism with a locally built universal
 # pip wheel. This proves final-path venv bootstrap works without using old pip.
