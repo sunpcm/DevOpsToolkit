@@ -27,6 +27,33 @@ sha256_file() {
   fi
 }
 
+install_state_fingerprint() {
+  python3 - "$1" <<'PY'
+import hashlib
+import os
+import stat
+import sys
+from pathlib import Path
+
+root = Path(sys.argv[1])
+entries = []
+for path in sorted((root, *root.rglob("*"))):
+    relative = path.relative_to(root).as_posix()
+    if relative == ".install.lock" or relative.startswith(".install.lock/"):
+        continue
+    entry = path.lstat()
+    if stat.S_ISLNK(entry.st_mode):
+        entries.append((relative, "link", os.readlink(path), stat.S_IMODE(entry.st_mode)))
+    elif stat.S_ISREG(entry.st_mode):
+        digest = hashlib.sha256(path.read_bytes()).hexdigest()
+        entries.append((relative, "file", digest, stat.S_IMODE(entry.st_mode)))
+    elif stat.S_ISDIR(entry.st_mode):
+        entries.append((relative, "dir", stat.S_IMODE(entry.st_mode)))
+for item in entries:
+    print("\t".join(map(str, item)))
+PY
+}
+
 make_release() {
   local version="$1" output_dir="$2"
   local collection_mode="${3:-bundled}"
@@ -152,6 +179,10 @@ echo 'ansible-playbook [core 2.21.4]'
 EOF
 cat >"${MOCK_BIN}/ansible-galaxy" <<'EOF'
 #!/usr/bin/env bash
+if [[ "${1:-}" == "--version" ]]; then
+  echo 'ansible-galaxy [core 2.21.4]'
+  exit 0
+fi
 printf '%s\n' "$*" >>"${DEVOPS_TOOLKIT_TEST_GALAXY_LOG}"
 [[ -z "${DEVOPS_TOOLKIT_TEST_GALAXY_FAIL:-}" ]]
 EOF
@@ -181,6 +212,7 @@ done
 
 export PATH="${MOCK_BIN}:${PATH}"
 export HOME="${TMP_DIR}/home"
+LOCK_HOME="${TMP_DIR}/home"
 export DEVOPS_TOOLKIT_TEST_GALAXY_LOG="${TMP_DIR}/galaxy.log"
 export DEVOPS_TOOLKIT_TEST_COSIGN_LOG="${TMP_DIR}/cosign.log"
 : >"${DEVOPS_TOOLKIT_TEST_GALAXY_LOG}"
@@ -199,6 +231,8 @@ ensure_managed_runtime() {
   if [[ ! -f "\${runtime_dir}/.ready" ]]; then
     mkdir -p "\${runtime_dir}/bin"
     cp "${MOCK_BIN}/ansible-playbook" "${MOCK_BIN}/ansible-galaxy" "\${runtime_dir}/bin/"
+    printf '%s\\n' '#!/bin/sh' 'printf "%s\\n" "2.21.4"' >"\${runtime_dir}/bin/python"
+    chmod 0755 "\${runtime_dir}/bin/python"
     printf '%s\\n' '2.21.4' >"\${runtime_dir}/.ready"
     printf '%s\\n' "\${runtime_dir}" >>"${TMP_DIR}/runtime-created.log"
   fi
@@ -249,17 +283,42 @@ assert stat.S_IMODE(current.lstat().st_mode) & 0o055 == 0o055
 assert stat.S_IMODE(release.stat().st_mode) == 0o755
 assert stat.S_IMODE((release.parents[1] / ".release-sha256").stat().st_mode) == 0o600
 assert stat.S_IMODE(release.parents[1].stat().st_mode) == 0o755
+assert (release.parents[1] / ".install-receipt.json").is_file()
 PY
+[[ ! -e "${HOME}/.local/share/devops-toolkit/.install.lock" ]] || \
+  fail "正常安装结束后安装锁未释放"
+python3 "${ROOT_DIR}/bin/devops-toolkit-lifecycle" \
+  --install-base "${HOME}/.local/share/devops-toolkit" \
+  --bin-dir "${HOME}/.local/bin" \
+  verify v0.1.0 >/dev/null
 
 # Reinstalling the same verified version must keep working without a duplicate release.
+mkdir -p \
+  "${HOME}/.local/share/devops-toolkit/releases/unknown-release" \
+  "${HOME}/.local/share/devops-toolkit/runtime/unknown-runtime" \
+  "${HOME}/.local/share/devops-toolkit/releases/v0.1.0/bin/__pycache__"
+printf 'keep-release\n' \
+  >"${HOME}/.local/share/devops-toolkit/releases/unknown-release/data"
+printf 'keep-runtime\n' \
+  >"${HOME}/.local/share/devops-toolkit/runtime/unknown-runtime/data"
+printf 'cache\n' \
+  >"${HOME}/.local/share/devops-toolkit/releases/v0.1.0/bin/__pycache__/fixture.pyc"
 DEVOPS_TOOLKIT_DOWNLOAD_BASE="file://${RELEASE_V1}" \
   "${INSTALLER}" --user --no-run --version v0.1.0
-[[ "$(find "${HOME}/.local/share/devops-toolkit/releases" -mindepth 1 -maxdepth 1 -type d | wc -l | tr -d ' ')" == "1" ]] || \
-  fail "重复安装产生了重复版本目录"
+[[ "$(find "${HOME}/.local/share/devops-toolkit/releases" -mindepth 1 -maxdepth 1 -type d -name 'v0.1.0' | wc -l | tr -d ' ')" == "1" ]] || \
+  fail "重复安装产生了重复版本目录或删除了未知 release"
 [[ "$(wc -l <"${TMP_DIR}/runtime-created.log" | tr -d ' ')" == "1" ]] || \
   fail "重复安装重建了隔离 runtime"
 [[ "$(wc -l <"${DEVOPS_TOOLKIT_TEST_GALAXY_LOG}" | tr -d ' ')" == "0" ]] || \
   fail "内置 collections 的安装或重复安装仍调用了 Galaxy"
+[[ -f "${HOME}/.local/share/devops-toolkit/releases/unknown-release/data" ]] || \
+  fail "重复安装删除了未知 release"
+[[ -f "${HOME}/.local/share/devops-toolkit/runtime/unknown-runtime/data" ]] || \
+  fail "重复安装删除了未知 runtime"
+python3 "${ROOT_DIR}/bin/devops-toolkit-lifecycle" \
+  --install-base "${HOME}/.local/share/devops-toolkit" \
+  --bin-dir "${HOME}/.local/bin" \
+  verify v0.1.0 >/dev/null
 
 MODE_HOME="${TMP_DIR}/world-writable-home"
 mkdir -p "${MODE_HOME}"
@@ -295,6 +354,20 @@ if DEVOPS_TOOLKIT_DOWNLOAD_BASE="file://${RELEASE_V2}" \
   fail "版本不匹配未被拒绝"
 fi
 [[ "$("${HOME}/.local/bin/devops-toolkit" --version)" == "v0.2.0" ]] || fail "失败安装改变了 current"
+
+# A tampered existing release must be rejected before current changes.
+RECEIPT_HOME="${TMP_DIR}/receipt-home"
+mkdir -p "${RECEIPT_HOME}"
+HOME="${RECEIPT_HOME}" DEVOPS_TOOLKIT_DOWNLOAD_BASE="file://${RELEASE_V1}" \
+  "${INSTALLER}" --user --no-run --version v0.1.0 >/dev/null
+RECEIPT_RELEASE="${RECEIPT_HOME}/.local/share/devops-toolkit/releases/v0.1.0"
+printf 'tampered\n' >>"${RECEIPT_RELEASE}/VERSION"
+if HOME="${RECEIPT_HOME}" DEVOPS_TOOLKIT_DOWNLOAD_BASE="file://${RELEASE_V1}" \
+  "${INSTALLER}" --user --no-run --version v0.1.0 >/dev/null 2>&1; then
+  fail "receipt 校验失败后仍允许重复安装"
+fi
+[[ "$(readlink "${RECEIPT_HOME}/.local/share/devops-toolkit/current")" == \
+  "releases/v0.1.0" ]] || fail "receipt 校验失败破坏了 current"
 
 # Bad and missing checksums must fail without changing current.
 BAD_CHECKSUM="${TMP_DIR}/bad-checksum"
@@ -416,6 +489,9 @@ if HOME="${INVALID_BUNDLE_HOME}" \
 fi
 [[ ! -e "${INVALID_BUNDLE_HOME}/.local/share/devops-toolkit/current" ]] || \
   fail "内置 collection 校验失败后切换了 current"
+[[ -z "$(find "${INVALID_BUNDLE_HOME}/.local/share/devops-toolkit/releases" \
+  -maxdepth 1 \( -name '.install-*' -o -name '.install-*.owner' \) -print -quit)" ]] || \
+  fail "本轮失败安装遗留 release staging 或 owner 标记"
 
 for invalid_case in marker lock; do
   invalid_home="${TMP_DIR}/invalid-${invalid_case}-home"
@@ -444,6 +520,43 @@ HOME="${LEGACY_HOME}" DEVOPS_TOOLKIT_DOWNLOAD_BASE="file://${RELEASE_LEGACY}" \
 galaxy_after="$(wc -l <"${DEVOPS_TOOLKIT_TEST_GALAXY_LOG}" | tr -d ' ')"
 [[ "$((galaxy_after - galaxy_before))" == "1" ]] || \
   fail "旧版 Release 没有调用 Galaxy 兼容安装"
+LEGACY_RELEASE="${LEGACY_HOME}/.local/share/devops-toolkit/releases/v0.1.7"
+LEGACY_MARKER_SHA="$(sha256_file "${LEGACY_RELEASE}/.release-sha256")"
+LEGACY_READY_SHA="$(sha256_file "${LEGACY_RELEASE}/.collections-ready")"
+[[ ! -e "${LEGACY_RELEASE}/.install-receipt.json" ]] || \
+  fail "旧版 Release 被未经证明地回填 receipt"
+HOME="${LEGACY_HOME}" DEVOPS_TOOLKIT_DOWNLOAD_BASE="file://${RELEASE_LEGACY}" \
+  "${INSTALLER}" --user --no-run --version v0.1.7 >/dev/null
+[[ ! -e "${LEGACY_RELEASE}/.install-receipt.json" ]] || \
+  fail "重复安装旧版 Release 时生成了伪造完整性 receipt"
+[[ "$(sha256_file "${LEGACY_RELEASE}/.release-sha256")" == "${LEGACY_MARKER_SHA}" ]] || \
+  fail "重复安装改写了旧版 archive SHA 元数据"
+[[ "$(sha256_file "${LEGACY_RELEASE}/.collections-ready")" == "${LEGACY_READY_SHA}" ]] || \
+  fail "重复安装改写了旧版 collection ready 元数据"
+
+# Existing releases must not bypass the collections-ready metadata contract.
+# Exercise the legacy no-receipt path so this specifically reaches the marker
+# check rather than failing earlier in receipt validation.
+printf '%064d\n' 0 >"${LEGACY_RELEASE}/.collections-ready"
+if HOME="${LEGACY_HOME}" DEVOPS_TOOLKIT_DOWNLOAD_BASE="file://${RELEASE_LEGACY}" \
+  "${INSTALLER}" --user --no-run --version v0.1.7 >/dev/null 2>&1; then
+  fail "已有版本的错误 collection ready SHA 被接受"
+fi
+[[ "$("${LEGACY_HOME}/.local/bin/devops-toolkit" --version)" == "v0.1.7" ]] || \
+  fail "collection ready SHA 校验失败改变了旧版本入口"
+[[ "$(readlink "${LEGACY_HOME}/.local/share/devops-toolkit/current")" == \
+  "releases/v0.1.7" ]] || fail "collection ready SHA 校验失败改变了 current"
+
+mv "${LEGACY_RELEASE}/.collections-ready" "${LEGACY_RELEASE}/.collections-ready.real"
+ln -s .collections-ready.real "${LEGACY_RELEASE}/.collections-ready"
+if HOME="${LEGACY_HOME}" DEVOPS_TOOLKIT_DOWNLOAD_BASE="file://${RELEASE_LEGACY}" \
+  "${INSTALLER}" --user --no-run --version v0.1.7 >/dev/null 2>&1; then
+  fail "已有版本将 collection ready 符号链接当作可信元数据"
+fi
+[[ "$("${LEGACY_HOME}/.local/bin/devops-toolkit" --version)" == "v0.1.7" ]] || \
+  fail "collection ready 类型校验失败改变了旧版本入口"
+rm "${LEGACY_RELEASE}/.collections-ready"
+mv "${LEGACY_RELEASE}/.collections-ready.real" "${LEGACY_RELEASE}/.collections-ready"
 
 # A new signed release cannot silently lose its bundle and fetch from Galaxy.
 MISSING_BUNDLE_HOME="${TMP_DIR}/missing-bundle-home"
@@ -523,7 +636,9 @@ fi
   apt_get_available() { return 0; }
   run_apt_get() {
     echo "$*" >>"${APT_LOG}"
-    [[ "${1:-}" == install ]] && : >"${marker}"
+    if [[ "${1:-}" == install ]]; then
+      : >"${marker}"
+    fi
     return 0
   }
   ensure_dependencies
@@ -640,6 +755,423 @@ ln -s "${MOCK_SHASUM_DIR}/shasum" "${NO_SHA256SUM_DIR}/shasum"
   source "${ROOT_DIR}/install.sh"
   [[ "$(effective_uid)" == "${EUID}" ]] || fail "effective_uid 返回值与 EUID 不一致"
 )
+
+# Shared-root lock contention and signals must preserve the installed state.
+LOCK_BASE="${LOCK_HOME}/.local/share/devops-toolkit"
+LOCK_HOLDER="${TMP_DIR}/lock-holder.sh"
+LOCK_READY_ONE="${TMP_DIR}/lock-ready-one"
+LOCK_READY_TWO="${TMP_DIR}/lock-ready-two"
+cat >"${LOCK_HOLDER}" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+source "$1"
+INSTALL_MODE=user
+trap cleanup EXIT
+trap 'on_signal 129' HUP
+trap 'on_signal 130' INT
+trap 'on_signal 143' TERM
+trap 'on_signal 131' QUIT
+acquire_install_lock --user --no-run
+: >"$2"
+sleep 60 &
+wait "$!" || true
+EOF
+chmod +x "${LOCK_HOLDER}"
+STATE_BEFORE_LOCK="$(install_state_fingerprint "${LOCK_BASE}")"
+env HOME="${LOCK_HOME}" DEVOPS_TOOLKIT_INSTALL_BASE="${LOCK_BASE}" \
+  "${LOCK_HOLDER}" "${ROOT_DIR}/install.sh" "${LOCK_READY_ONE}" \
+  >"${TMP_DIR}/lock-holder-one.log" 2>&1 &
+LOCK_PID_ONE=$!
+deadline=$((SECONDS + 10))
+while [[ ! -e "${LOCK_READY_ONE}" && "${SECONDS}" -lt "${deadline}" ]]; do
+  sleep 0.05
+done
+[[ -e "${LOCK_READY_ONE}" ]] || {
+  kill -KILL "${LOCK_PID_ONE}" 2>/dev/null || true
+  fail "安装锁持有进程未启动"
+}
+if (
+  source "${ROOT_DIR}/install.sh"
+  INSTALL_MODE=user
+  acquire_install_lock --user --no-run
+) >"${TMP_DIR}/lock-competitor.out" 2>"${TMP_DIR}/lock-competitor.err"; then
+  fail "竞争的安装操作没有互斥失败"
+fi
+grep -F '不会自动删除未知锁' "${TMP_DIR}/lock-competitor.err" >/dev/null || \
+  fail "锁竞争错误缺少人工恢复提示"
+kill -TERM "${LOCK_PID_ONE}"
+LOCK_STATUS_ONE=0
+wait "${LOCK_PID_ONE}" || LOCK_STATUS_ONE=$?
+[[ "${LOCK_STATUS_ONE}" -ne 0 ]] || fail "收到 TERM 的锁持有进程异常成功退出"
+[[ ! -e "${LOCK_BASE}/.install.lock" ]] || fail "TERM 后未释放安装锁"
+[[ "$(install_state_fingerprint "${LOCK_BASE}")" == "${STATE_BEFORE_LOCK}" ]] || \
+  fail "锁竞争或 TERM 改变了 release/runtime/current"
+
+env HOME="${LOCK_HOME}" DEVOPS_TOOLKIT_INSTALL_BASE="${LOCK_BASE}" \
+  "${LOCK_HOLDER}" "${ROOT_DIR}/install.sh" "${LOCK_READY_TWO}" \
+  >"${TMP_DIR}/lock-holder-two.log" 2>&1 &
+LOCK_PID_TWO=$!
+deadline=$((SECONDS + 10))
+while [[ ! -e "${LOCK_READY_TWO}" && "${SECONDS}" -lt "${deadline}" ]]; do
+  sleep 0.05
+done
+[[ -e "${LOCK_READY_TWO}" ]] || {
+  kill -KILL "${LOCK_PID_TWO}" 2>/dev/null || true
+  fail "SIGKILL 测试的锁持有进程未启动"
+}
+kill -KILL "${LOCK_PID_TWO}"
+wait "${LOCK_PID_TWO}" 2>/dev/null || true
+[[ -d "${LOCK_BASE}/.install.lock" ]] || fail "SIGKILL 后 stale lock 被静默删除"
+[[ -f "${LOCK_BASE}/.install.lock/owner" ]] || \
+  fail "SIGKILL 遗留锁缺少 owner 文件"
+STALE_OWNER_HAS_PID=false
+while IFS= read -r owner_line; do
+  if [[ "${owner_line}" == pid=* ]]; then
+    STALE_OWNER_HAS_PID=true
+    break
+  fi
+done <"${LOCK_BASE}/.install.lock/owner"
+[[ "${STALE_OWNER_HAS_PID}" == true ]] || \
+  fail "SIGKILL 遗留锁缺少 PID 记录"
+(
+  source "${ROOT_DIR}/install.sh"
+  INSTALL_MODE=user
+  acquire_install_lock --user --no-run
+) >"${TMP_DIR}/stale-lock.out" 2>"${TMP_DIR}/stale-lock.err" && \
+  fail "stale lock 被自动接管"
+grep -F '不会自动删除未知锁' "${TMP_DIR}/stale-lock.err" >/dev/null || \
+  fail "stale lock 错误缺少人工恢复提示"
+[[ "$(install_state_fingerprint "${LOCK_BASE}")" == "${STATE_BEFORE_LOCK}" ]] || \
+  fail "SIGKILL 或 stale lock 检查改变了已安装状态"
+rm -rf "${LOCK_BASE}/.install.lock"
+
+# TERM after release staging begins removes only this process's stage and marker.
+RELEASE_SIGNAL="${TMP_DIR}/release-signal"
+make_release v0.9.0 "${RELEASE_SIGNAL}"
+STAGE_SIGNAL_TEMP="${TMP_DIR}/stage-signal-temp"
+STAGE_SIGNAL_READY="${TMP_DIR}/stage-signal-ready"
+mkdir -p "${STAGE_SIGNAL_TEMP}/extracted"
+cp -R "${TMP_DIR}/stage-v0.9.0/devops-toolkit" \
+  "${STAGE_SIGNAL_TEMP}/extracted/devops-toolkit"
+printf '%064d\n' 1 >"${STAGE_SIGNAL_TEMP}/verified.sha256"
+STAGE_SIGNAL_WRAPPER="${TMP_DIR}/stage-signal.sh"
+cat >"${STAGE_SIGNAL_WRAPPER}" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+source "$1"
+INSTALL_MODE=user
+TEMP_DIR="$2"
+CONTROLLER_PYTHON="$3"
+trap cleanup EXIT
+trap 'on_signal 129' HUP
+trap 'on_signal 130' INT
+trap 'on_signal 143' TERM
+trap 'on_signal 131' QUIT
+acquire_install_lock --user --no-run
+SIGNAL_READY="$4"
+cp() {
+  : >"${SIGNAL_READY}"
+  kill -TERM "$$"
+}
+install_release "$5"
+EOF
+chmod +x "${STAGE_SIGNAL_WRAPPER}"
+CURRENT_BEFORE_STAGE_SIGNAL="$(readlink "${LOCK_BASE}/current")"
+STAGE_SIGNAL_STATUS=0
+env HOME="${LOCK_HOME}" DEVOPS_TOOLKIT_INSTALL_BASE="${LOCK_BASE}" \
+  "${STAGE_SIGNAL_WRAPPER}" \
+  "${ROOT_DIR}/install.sh" "${STAGE_SIGNAL_TEMP}" "$(type -P python3)" \
+  "${STAGE_SIGNAL_READY}" v0.9.0 \
+  >"${TMP_DIR}/stage-signal.log" 2>&1 || STAGE_SIGNAL_STATUS=$?
+[[ "${STAGE_SIGNAL_STATUS}" -ne 0 ]] || fail "stage 阶段 TERM 没有中断安装"
+[[ -e "${STAGE_SIGNAL_READY}" ]] || fail "测试没有进入 release staging 的复制阶段"
+[[ "$(readlink "${LOCK_BASE}/current")" == "${CURRENT_BEFORE_STAGE_SIGNAL}" ]] || \
+  fail "stage 阶段 TERM 改变了 current"
+[[ ! -e "${LOCK_BASE}/.install.lock" ]] || fail "stage 阶段 TERM 后未释放锁"
+[[ -z "$(find "${LOCK_BASE}/releases" -maxdepth 1 \
+  \( -name '.install-*' -o -name '.install-*.owner' \) -print -quit)" ]] || \
+  fail "stage 阶段 TERM 遗留了本轮 stage 或 owner 标记"
+
+# The pip security pin is exact and must not drift to a movable source.
+grep -Fx 'readonly RUNTIME_PIP_VERSION="26.3"' "${ROOT_DIR}/install.sh" >/dev/null
+grep -Fx 'readonly RUNTIME_PIP_WHEEL_URL="https://files.pythonhosted.org/packages/07/25/ee8c38ae72d66b844ce8eb9711ba905dba21ca1a8a0c960057c41cd23337/pip-26.3-py3-none-any.whl"' \
+  "${ROOT_DIR}/install.sh" >/dev/null
+grep -Fx 'readonly RUNTIME_PIP_WHEEL_SHA256="f3b60b20ffaadd4415ed7957212a38ac63fa4c5fa375bd0f4a797777940fad13"' \
+  "${ROOT_DIR}/install.sh" >/dev/null
+
+# pip bootstrap and ansible installation receive an explicit, clean environment.
+PIP_ENV_FILE="${TMP_DIR}/pip-environment.txt"
+env \
+  PIP_CONFIG_FILE=/untrusted/pip.conf \
+  PIP_TARGET=/untrusted/target \
+  PIP_PREFIX=/untrusted/prefix \
+  PYTHONPATH=/untrusted/python \
+  HTTPS_PROXY=http://127.0.0.1:9 \
+  NO_PROXY=localhost \
+  bash -c "
+    source \"\$1\"
+    INSTALL_MODE=user
+    TEMP_DIR=\"\$2\"
+    runtime_pip_environment /usr/bin/env
+  " _ "${ROOT_DIR}/install.sh" "${TMP_DIR}/pip-environment" >"${PIP_ENV_FILE}"
+grep -Fx 'PIP_CONFIG_FILE=/dev/null' "${PIP_ENV_FILE}" >/dev/null || \
+  fail "pip 环境没有禁用外部 pip 配置"
+grep -Fx 'HTTPS_PROXY=http://127.0.0.1:9' "${PIP_ENV_FILE}" >/dev/null || \
+  fail "pip 环境没有保留必要代理"
+grep -Fx 'NO_PROXY=localhost' "${PIP_ENV_FILE}" >/dev/null || \
+  fail "pip 环境没有保留 no_proxy"
+if grep -Eq '^(PIP_TARGET|PIP_PREFIX|PYTHONPATH)=' "${PIP_ENV_FILE}"; then
+  fail "pip 环境继承了重定向或 Python 加载变量"
+fi
+
+# Build a real venv at the final runtime path, then execute real ansible console
+# entries whose shebangs point at that final path. No network is used.
+SOURCE_PYTHON="$(type -P python3)"
+SOURCE_SITE="$(python3 -c \
+  'from pathlib import Path; import ansible; print(Path(ansible.__file__).resolve().parent.parent)')"
+SOURCE_PIP_VERSION="$(python3 -c \
+  'import importlib.metadata; print(importlib.metadata.version("pip"))')"
+RUNTIME_TEST_HOME="${TMP_DIR}/runtime-test-home"
+RUNTIME_TEST_TEMP="${TMP_DIR}/runtime-test-temp"
+mkdir -p "${RUNTIME_TEST_HOME}" "${RUNTIME_TEST_TEMP}"
+RUNTIME_INSTALL_COUNT="${TMP_DIR}/runtime-install-count"
+RUNTIME_PIP_EXECUTED="${TMP_DIR}/runtime-pip-executed"
+cat >"${TMP_DIR}/runtime-test.sh" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+source "$1"
+INSTALL_MODE=user
+TEMP_DIR="$2"
+CONTROLLER_PYTHON="$3"
+prepare_runtime_pip_wheel() {
+  RUNTIME_PIP_WHEEL_PATH="/fixture/pip-26.3-py3-none-any.whl"
+}
+bootstrap_runtime_pip() {
+  [[ "$1" == "$(managed_runtime_dir)" ]]
+}
+install_runtime_packages() {
+  local runtime_dir="$1"
+  printf 'called\n' >>"${RUNTIME_TEST_INSTALL_COUNT}"
+  python3 - "$runtime_dir" "${RUNTIME_TEST_SOURCE_SITE}" \
+    "${RUNTIME_TEST_PIP_MARKER}" <<'PY'
+import json
+import os
+import shutil
+import sys
+from pathlib import Path
+
+runtime = Path(sys.argv[1])
+source_site = Path(sys.argv[2])
+pip_marker = sys.argv[3]
+target_site = next((runtime / "lib").glob("python*/site-packages"))
+shutil.copytree(source_site, target_site, dirs_exist_ok=True)
+for metadata in list(target_site.glob("pip-*.dist-info")):
+    metadata.rename(target_site / "pip-26.3.dist-info")
+metadata = target_site / "pip-26.3.dist-info" / "METADATA"
+lines = metadata.read_text(encoding="utf-8").splitlines()
+metadata.write_text(
+    "\n".join(
+        "Version: 26.3" if line.startswith("Version: ") else line
+        for line in lines
+    )
+    + "\n",
+    encoding="utf-8",
+)
+
+def entry(name: str, module: str) -> None:
+    path = runtime / "bin" / name
+    path.write_text(
+        f"#!{runtime}/bin/python\n"
+        "import sys\n"
+        f"from {module} import main\n"
+        "if __name__ == '__main__':\n"
+        f"    sys.argv[0] = sys.argv[0].removesuffix('.exe')\n"
+        "    main()\n",
+        encoding="utf-8",
+    )
+    path.chmod(0o755)
+
+entry("ansible-playbook", "ansible.cli.playbook")
+entry("ansible-galaxy", "ansible.cli.galaxy")
+pip = runtime / "bin" / "pip"
+pip.write_text(
+    "#!/bin/sh\n"
+    f"printf '%s\\n' executed > {json.dumps(pip_marker)}\n"
+    "exit 42\n",
+    encoding="utf-8",
+)
+pip.chmod(0o755)
+PY
+}
+ensure_managed_runtime
+ensure_managed_runtime
+EOF
+chmod +x "${TMP_DIR}/runtime-test.sh"
+RUNTIME_TEST_INSTALL_COUNT="${RUNTIME_INSTALL_COUNT}" \
+  RUNTIME_TEST_SOURCE_SITE="${SOURCE_SITE}" \
+  RUNTIME_TEST_PIP_MARKER="${RUNTIME_PIP_EXECUTED}" \
+  HOME="${RUNTIME_TEST_HOME}" "${TMP_DIR}/runtime-test.sh" \
+  "${ROOT_DIR}/install.sh" "${RUNTIME_TEST_TEMP}" "${SOURCE_PYTHON}" \
+  >"${TMP_DIR}/runtime-test.log"
+RUNTIME_TEST_DIR="${RUNTIME_TEST_HOME}/.local/share/devops-toolkit/runtime/ansible-core-2.21.4"
+[[ "$(wc -l <"${RUNTIME_INSTALL_COUNT}" | tr -d ' ')" == "1" ]] || \
+  fail "完整 runtime 的重复 ensure 重建了包或重复安装"
+[[ ! -e "${RUNTIME_TEST_DIR}/.install-runtime-owner" ]] || \
+  fail "成功 runtime 残留本轮 owner 标记"
+[[ ! -e "${RUNTIME_PIP_EXECUTED}" ]] || \
+  fail "pip 版本检查执行了旧 pip 模块或入口"
+[[ "$(head -n 1 "${RUNTIME_TEST_DIR}/bin/ansible-playbook")" == \
+  "#!${RUNTIME_TEST_DIR}/bin/python" ]] || fail "ansible-playbook shebang 未指向最终 runtime"
+[[ "$(head -n 1 "${RUNTIME_TEST_DIR}/bin/ansible-galaxy")" == \
+  "#!${RUNTIME_TEST_DIR}/bin/python" ]] || fail "ansible-galaxy shebang 未指向最终 runtime"
+HOME="${RUNTIME_TEST_HOME}" ANSIBLE_LOCAL_TEMP="${RUNTIME_TEST_TEMP}" \
+  "${RUNTIME_TEST_DIR}/bin/ansible-playbook" --version | grep -F '[core 2.21.4]' >/dev/null
+HOME="${RUNTIME_TEST_HOME}" ANSIBLE_LOCAL_TEMP="${RUNTIME_TEST_TEMP}" \
+  "${RUNTIME_TEST_DIR}/bin/ansible-galaxy" --version | grep -F '[core 2.21.4]' >/dev/null
+
+# Upgrading pip in an existing system runtime must retain the shared
+# read/traverse convention without adding group or other write permission.
+SYSTEM_RUNTIME_TEST_HOME="${TMP_DIR}/system-runtime-test-home"
+SYSTEM_RUNTIME_TEST_TEMP="${TMP_DIR}/system-runtime-test-temp"
+mkdir -p "${SYSTEM_RUNTIME_TEST_HOME}" "${SYSTEM_RUNTIME_TEST_TEMP}"
+cat >"${TMP_DIR}/system-runtime-permission-test.sh" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+source "$1"
+INSTALL_MODE=system
+TEMP_DIR="$2"
+CONTROLLER_PYTHON="$3"
+RUNTIME_DIR="$(managed_runtime_dir)"
+PIP_UPGRADED="${TEMP_DIR}/pip-upgraded"
+VALIDATE_COUNT=0
+
+managed_runtime_valid() {
+  return 0
+}
+
+managed_runtime_pip_valid() {
+  [[ -f "${PIP_UPGRADED}" ]]
+}
+
+prepare_runtime_pip_wheel() {
+  RUNTIME_PIP_WHEEL_PATH="/fixture/pip-26.3-py3-none-any.whl"
+}
+
+bootstrap_runtime_pip() {
+  local runtime_dir="$1"
+  mkdir -p "${runtime_dir}/lib/python-venv/site-packages/new-pip"
+  umask 077
+  printf 'pip\n' >"${runtime_dir}/lib/python-venv/site-packages/new-pip/__init__.py"
+  printf '#!/bin/sh\nexit 0\n' >"${runtime_dir}/bin/new-pip-helper"
+  chmod 0700 "${runtime_dir}/lib/python-venv/site-packages/new-pip"
+  chmod 0600 \
+    "${runtime_dir}/lib/python-venv/site-packages/new-pip/__init__.py" \
+    "${runtime_dir}/bin/new-pip-helper"
+  : >"${PIP_UPGRADED}"
+}
+
+validate_system_install_paths() {
+  VALIDATE_COUNT=$((VALIDATE_COUNT + 1))
+  if [[ ! -f "${PIP_UPGRADED}" ]]; then
+    return 0
+  fi
+  "${CONTROLLER_PYTHON}" -I - "${RUNTIME_DIR}" <<'PY'
+import os
+import stat
+import sys
+from pathlib import Path
+
+root = Path(sys.argv[1])
+for path in (root, *root.rglob("*")):
+    info = path.lstat()
+    mode = stat.S_IMODE(info.st_mode)
+    if mode & 0o022:
+        raise SystemExit(f"unexpected non-root write permission: {path} {mode:04o}")
+    if stat.S_ISDIR(info.st_mode) and mode & 0o005 != 0o005:
+        raise SystemExit(f"runtime directory is not user readable/traversable: {path}")
+    if stat.S_ISREG(info.st_mode) and mode & 0o004 == 0:
+        raise SystemExit(f"runtime file is not user readable: {path}")
+PY
+}
+
+ensure_managed_runtime
+[[ "${VALIDATE_COUNT}" -ge 2 ]]
+EOF
+chmod +x "${TMP_DIR}/system-runtime-permission-test.sh"
+SYSTEM_RUNTIME_DIR="${SYSTEM_RUNTIME_TEST_HOME}/.local/share/devops-toolkit/runtime/ansible-core-2.21.4"
+mkdir -p "${SYSTEM_RUNTIME_DIR}/bin"
+printf '#!/bin/sh\nexit 0\n' >"${SYSTEM_RUNTIME_DIR}/bin/python"
+chmod 0755 "${SYSTEM_RUNTIME_DIR}/bin/python"
+HOME="${SYSTEM_RUNTIME_TEST_HOME}" \
+  DEVOPS_TOOLKIT_INSTALL_BASE="${SYSTEM_RUNTIME_TEST_HOME}/.local/share/devops-toolkit" \
+  "${TMP_DIR}/system-runtime-permission-test.sh" \
+  "${ROOT_DIR}/install.sh" "${SYSTEM_RUNTIME_TEST_TEMP}" "${SOURCE_PYTHON}" \
+  >"${TMP_DIR}/system-runtime-permission-test.log"
+python3 - "${SYSTEM_RUNTIME_DIR}" <<'PY'
+import stat
+import sys
+from pathlib import Path
+
+root = Path(sys.argv[1])
+for path in (root, *root.rglob("*")):
+    mode = stat.S_IMODE(path.lstat().st_mode)
+    assert not mode & 0o022, f"non-root write permission remains: {path}"
+    if path.is_dir():
+        assert mode & 0o005 == 0o005, f"directory not user-readable/traversable: {path}"
+    elif path.is_file():
+        assert mode & 0o004 == 0o004, f"file not user-readable: {path}"
+PY
+
+# Exercise the wheel-runpy self-install mechanism with a locally built universal
+# pip wheel. This proves final-path venv bootstrap works without using old pip.
+PIP_MECHANISM_RUNTIME="${TMP_DIR}/pip-mechanism-runtime"
+"${SOURCE_PYTHON}" -I -B -m venv --without-pip "${PIP_MECHANISM_RUNTIME}"
+PIP_MECHANISM_WHEEL="${TMP_DIR}/pip-${SOURCE_PIP_VERSION}-py3-none-any.whl"
+python3 - "${SOURCE_SITE}" "${PIP_MECHANISM_WHEEL}" "${SOURCE_PIP_VERSION}" <<'PY'
+import sys
+import zipfile
+from pathlib import Path
+
+site = Path(sys.argv[1])
+wheel = Path(sys.argv[2])
+version = sys.argv[3]
+dist_info = site / f"pip-{version}.dist-info"
+assert (site / "pip").is_dir()
+assert dist_info.is_dir()
+with zipfile.ZipFile(wheel, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+    for root in (site / "pip", dist_info):
+        for path in sorted(root.rglob("*")):
+            if path.is_file():
+                archive.write(path, path.relative_to(site).as_posix())
+PY
+(
+  source "${ROOT_DIR}/install.sh"
+  INSTALL_MODE=user
+  TEMP_DIR="${TMP_DIR}/pip-mechanism-temp"
+  runtime_pip_environment "${PIP_MECHANISM_RUNTIME}/bin/python" \
+    -I -B - "${PIP_MECHANISM_WHEEL}" <<'PY'
+import runpy
+import sys
+
+wheel = sys.argv[1]
+sys.path.insert(0, wheel)
+sys.argv = [
+    "pip",
+    "--isolated",
+    "install",
+    "--no-index",
+    "--no-deps",
+    "--no-cache-dir",
+    "--disable-pip-version-check",
+    "--force-reinstall",
+    wheel,
+]
+runpy.run_module("pip.__main__", run_name="__main__", alter_sys=True)
+PY
+)
+[[ "$("${PIP_MECHANISM_RUNTIME}/bin/python" -I -B -c \
+  'import importlib.metadata; print(importlib.metadata.version("pip"))')" == \
+  "${SOURCE_PIP_VERSION}" ]] || fail "从已校验 wheel 自安装 pip 后版本不一致"
 
 "${ROOT_DIR}/install.sh" --help >/dev/null
 echo "安装器测试通过。"

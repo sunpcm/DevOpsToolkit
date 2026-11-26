@@ -1,6 +1,8 @@
 # Multipass 真实环境测试
 
 `tests/multipass-smoke.sh` 用一次性 Ubuntu 22.04 和 24.04 实例验证统一 Ansible 实现。
+报告 schema、单架构校验命令和可选双架构矩阵见
+[跨平台 VM 与正式 Release 验收](PLATFORM_ACCEPTANCE.md)。
 
 ## 为什么必须使用临时实例
 
@@ -40,7 +42,8 @@ generator 的 `/run/systemd/generator/ssh.socket.d/addresses.conf`，否则 gene
 默认行为：
 
 - 创建 `devops-toolkit-2204-test-*` 和 `devops-toolkit-2404-test-*`；
-- 验证实例版本、Apple Silicon 架构、联网和宿主项目标记文件传输；
+- 验证实例版本，并分别记录宿主 `uname -s` / `uname -m` 与两个 guest 的 `uname -m`；
+  不假定宿主或 guest 固定为 Apple Silicon；联网和宿主项目标记文件传输也在同一轮验证；
 - 生成一次性 SSH 密钥并配置 root bootstrap 入口；
 - 创建 `devops_test`；prepare 保留 22/2222，随后从普通用户 2222 独立连接执行 finalize，
   最后验证 listener/UFW 已移除 22；
@@ -55,8 +58,15 @@ generator 的 `/run/systemd/generator/ssh.socket.d/addresses.conf`，否则 gene
   --report /tmp/devops-toolkit-vm-smoke.txt
 ```
 
-报告记录 source SHA、工作树状态、ansible-core 版本、Ubuntu 镜像、故障测试开关、结果和清理状态。
-默认即使测试失败也会写报告；报告可保存，一次性私钥和详细临时日志不会被保留。
+当前 schema 2 报告记录 source SHA、工作树状态、`host_system`、`host_arch`、Ubuntu 镜像、
+`guest_architectures`、故障测试开关、结果和清理状态。观测值按实际机器写入，例如当前
+macOS Apple Silicon 宿主可记录 `Darwin` / `arm64`，对应 ARM64 Ubuntu guest 记录
+`aarch64`；libDev AMD64 宿主可记录 `Linux` / `x86_64`，AMD64 Docker guest 也记录
+`x86_64`。Docker 观测只说明受限容器环境，不能被改写成 Multipass VM 证据。
+
+schema 1 仅用于历史归档和人工审计：它缺少实际宿主/guest 架构字段，当前 `verify-report`
+与 `verify-matrix` 会拒绝，不能通过手工补写未观测字段升级成 schema 2。默认即使测试失败也会写
+报告；报告可保存，一次性私钥和详细临时日志不会被保留。
 
 只有明确需要人工排障时才保留现场：
 
@@ -81,8 +91,8 @@ DEVOPS_TOOLKIT_UV_RELEASE_BASE_URL="https://可信镜像.example/astral-sh/uv/re
 ```
 
 镜像目录必须包含仓库当前 `uv_artifacts` 对应的文件；下载后仍执行固定 SHA256 校验。
-该示例验证当前候选源码的 uv `0.13.7` pin，不代表已发布的 `v0.1.10` 资产已经更新；
-完整候选/发布 smoke 仍按发布门禁要求对精确 SHA 执行。
+`v0.1.12` 已包含 uv `0.13.7` pin；该示例验证当前源码，完整发布 smoke 仍按门禁要求
+对精确 tag 的来源 SHA 执行。
 
 如果 Mac 使用仅监听本机的代理，且 Multipass VM 受到 Fake-IP DNS 影响，可以先通过临时 TCP 转发
 向 VM 暴露一个无认证的 HTTP 代理，再执行：
@@ -125,7 +135,7 @@ SSH、UFW、Docker、Nginx 和幂等性结果。`--with-faults` 本身不启用 
 
 真实 Ubuntu 24.04 限定路径已验证：IPv6 内核能力被拒绝时只保留 v4 listener，恢复后可恢复双栈；
 第二次运行 `changed=0`，迁移到新端口后严格主机校验的密钥登录成功，未知 socket 配置保留。该结果
-不等于完整候选或正式 Release 已验收。
+只覆盖报告记录的精确源码和平台，不等于其它候选、架构或正式 Release 的全量验收。
 
 只读检查未切换 SSH 端口的实例：
 
@@ -152,4 +162,21 @@ Ubuntu 22.04/24.04、二次 `changed=0` 与故障恢复，保存不含凭据的�
 `scripts/verify-vm-evidence.py` 检查报告的同 SHA、8 天内、通过、故障覆盖和清理结果；
 `release` Environment 的审批人再核对原件、SHA256、tag SHA 和同 SHA CI 后批准。
 这是一道人为门槛，GitHub 无法自动证明本地报告的真实性；审批缺席或证据不一致时必须拒绝发布。
-完整命令见[发布流程](RELEASING.md)。
+完整命令见[发布流程](RELEASING.md)；跨平台字段、`--expected-arch` 和可选双报告矩阵见
+[跨平台 VM 与正式 Release 验收](PLATFORM_ACCEPTANCE.md)。
+
+2026-11-11 的发布前源码门禁已在精确来源提交
+`9ef2afacadc60057d00df0be37ceb1cc72f530cb` 上通过一次性 Ubuntu 22.04/24.04 ARM64
+验收，覆盖 `ansible-core 2.21.4`、故障恢复、uv 下载校验、二次幂等、新端口登录、
+禁用 root 后普通用户管理和清理。机器可读报告为 `result=passed`、`source_dirty=false`，
+SHA256 为 `cd8274b4660913fad500389690afae64daad02c7f2094431c31aa0bd1ef0393e`，
+与 `v0.1.12` Release 审批回执一致。签名安装在 Ubuntu 24.04 ARM64 上另通过三种模式和
+重复安装。2026-11-26 又在 Ubuntu 24.04 ARM64 Multipass 真实 VM 中完成 `v0.1.11`
+普通用户安装到 `v0.1.12` 升级、重复安装、手工回滚/前滚、系统安装、launcher/doctor
+检查和已安装包 Git + uv 子集。原生 x86_64 Ubuntu 24.04 Docker 严格隔离容器（不是 VM）
+也验证了完整安装生命周期和同一 Git + uv 子集；容器结果不能替代完整的 amd64 Multipass
+VM 验收。该组合仍没有覆盖完整 amd64 VM、真实 WSL2、macOS 系统模式，或由已安装签名包
+执行完整交互 Playbook、全系统 bootstrap。
+脱敏摘要见[2026-11-11 历史记录](../archive/progress/2026-11-11-v012-release-install.md)
+、[2026-11-26 x86_64 容器记录](../archive/progress/2026-11-26-v012-amd64-container.md)
+和[2026-11-26 ARM64 真实 VM 记录](../archive/progress/2026-11-26-v012-arm64-vm.md)。

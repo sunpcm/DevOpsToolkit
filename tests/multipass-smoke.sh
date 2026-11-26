@@ -18,10 +18,13 @@ STARTED_AT="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 SOURCE_SHA="unknown"
 SOURCE_DIRTY="unknown"
 ANSIBLE_CORE_VERSION="unknown"
+HOST_SYSTEM="unknown"
+HOST_ARCH="unknown"
 CURRENT_STAGE="preflight"
 declare -a REQUESTED_INSTANCES=()
 declare -a ACTIVE_INSTANCES=()
 declare -a CREATED_INSTANCES=()
+declare -a GUEST_ARCHITECTURES=()
 
 usage() {
   cat <<'EOF'
@@ -40,6 +43,7 @@ usage() {
            --report 写入不含凭据的机器可读验收报告；默认不写文件。
            宿主网络使用本地代理时，可用 MULTIPASS_TEST_PROXY 为 VM 设置临时 HTTP 代理。
            VM DNS 返回 Fake-IP 时，可用 MULTIPASS_TEST_HOSTS 临时覆盖受限的官方域名。
+           镜像架构由 Multipass 和宿主决定；报告会记录宿主 uname 和每个 guest 的实际 uname。
   check    只检查实例状态、版本、架构、联网和 SSH 服务。
   cleanup  只删除由本脚本命名的 *-test-* 临时实例，先显示实例列表。
 
@@ -137,6 +141,39 @@ assert_instance_image() {
     die "${instance}: 实际系统不是 Ubuntu ${expected_version}"
 }
 
+record_guest_architecture() {
+  local instance="$1" architecture normalized host_normalized previous
+  local previous_architecture previous_normalized
+  architecture="$(multipass exec "${instance}" -- uname -m)" || \
+    die "${instance}: 无法读取 guest 实际架构"
+  case "${architecture}" in
+    x86_64|amd64) normalized="amd64" ;;
+    aarch64|arm64) normalized="arm64" ;;
+    *) die "${instance}: 不支持的 guest 架构：${architecture}" ;;
+  esac
+  case "${HOST_ARCH}" in
+    x86_64|amd64) host_normalized="amd64" ;;
+    aarch64|arm64) host_normalized="arm64" ;;
+    *) die "不支持的宿主架构：${HOST_ARCH}" ;;
+  esac
+  [[ "${host_normalized}" == "${normalized}" ]] || \
+    die "宿主/guest 架构不一致：host=${HOST_ARCH}，${instance}=${architecture}"
+  if ((${#GUEST_ARCHITECTURES[@]} > 0)); then
+    for previous in "${GUEST_ARCHITECTURES[@]}"; do
+      previous_architecture="${previous#*=}"
+      case "${previous_architecture}" in
+        x86_64|amd64) previous_normalized="amd64" ;;
+        aarch64|arm64) previous_normalized="arm64" ;;
+        *) die "不支持的既有 guest 架构：${previous}" ;;
+      esac
+      [[ "${previous_normalized}" == "${normalized}" ]] || \
+        die "Ubuntu 22.04/24.04 guest 架构不一致：${previous}, ${instance}=${architecture}"
+    done
+  fi
+  GUEST_ARCHITECTURES+=("${instance}=${architecture}")
+  echo "${instance}: guest 实际架构 ${architecture}（${normalized}）"
+}
+
 cleanup_instances() {
   local instance
   (($# > 0)) || die "cleanup 至少需要一个实例名"
@@ -173,22 +210,34 @@ cleanup_created_instances() {
 }
 
 write_report() {
-  local result="$1" cleanup_status="$2" report_tmp instance_csv
+  local result="$1" cleanup_status="$2" report_tmp instance_csv architecture_csv
   [[ -n "${REPORT_FILE}" ]] || return 0
-  instance_csv="$(IFS=,; echo "${ACTIVE_INSTANCES[*]}")"
+  if ((${#ACTIVE_INSTANCES[@]} > 0)); then
+    instance_csv="$(IFS=,; echo "${ACTIVE_INSTANCES[*]}")"
+  else
+    instance_csv="unknown"
+  fi
+  if ((${#GUEST_ARCHITECTURES[@]} > 0)); then
+    architecture_csv="$(IFS=,; echo "${GUEST_ARCHITECTURES[*]}")"
+  else
+    architecture_csv="unknown"
+  fi
   mkdir -p "$(dirname "${REPORT_FILE}")"
   report_tmp="${REPORT_FILE}.tmp.$$"
   umask 022
   cat >"${report_tmp}" <<EOF
-schema=1
+schema=2
 result=${result}
 source_sha=${SOURCE_SHA}
 source_dirty=${SOURCE_DIRTY}
 started_at=${STARTED_AT}
 finished_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)
 ansible_core=${ANSIBLE_CORE_VERSION}
+host_system=${HOST_SYSTEM}
+host_arch=${HOST_ARCH}
 ubuntu_images=22.04,24.04
 instances=${instance_csv}
+guest_architectures=${architecture_csv}
 managed_ssh_port=${MANAGED_SSH_PORT}
 test_uv=${TEST_UV}
 test_faults=${TEST_FAULTS}
@@ -428,11 +477,12 @@ run_fault_injections() {
   ssh_as_target "${ip}" "${key_file}" "${known_hosts}" \
     sudo sh -eu -s -- "${MANAGED_SSH_PORT}" <<'EOF'
 managed_ssh_port="$1"
+guest_arch="$(dpkg --print-architecture)"
 ufw --force disable
 ufw --force reset
 cp /etc/apt/keyrings/docker.asc /etc/apt/keyrings/docker.gpg
 printf '%s\n' \
-  'deb [arch=amd64 signed-by=/etc/apt/keyrings/docker.gpg] https://download.docker.com/linux/ubuntu jammy stable' \
+  "deb [arch=${guest_arch} signed-by=/etc/apt/keyrings/docker.gpg] https://download.docker.com/linux/ubuntu jammy stable" \
   >/etc/apt/sources.list.d/docker-legacy-test.list
 ufw allow "${managed_ssh_port}/tcp" comment 'Existing SSH rule'
 ufw allow 80/tcp comment 'Existing HTTP rule'
@@ -553,6 +603,7 @@ run_instance() {
 
   check_instance "${instance}"
   assert_instance_image "${instance}"
+  record_guest_architecture "${instance}"
   validate_transfer "${instance}"
   configure_test_proxy "${instance}"
   configure_test_hosts "${instance}"
@@ -781,6 +832,8 @@ main() {
   require_command ssh-keyscan
   require_command python3
   validate_test_hosts "${TEST_HOSTS}"
+  HOST_SYSTEM="$(uname -s)"
+  HOST_ARCH="$(uname -m)"
   SOURCE_SHA="$(git -C "${ROOT_DIR}" rev-parse HEAD)"
   if [[ -n "$(git -C "${ROOT_DIR}" status --porcelain)" ]]; then
     SOURCE_DIRTY=true

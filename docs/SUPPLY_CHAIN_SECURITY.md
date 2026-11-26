@@ -5,26 +5,39 @@ DevOpsToolkit 的 Release 使用两层校验：
 1. SHA256 检查下载是否完整，并阻止同版本内容静默变化。
 2. Sigstore/Cosign 验证产物确实由本仓库的 Release workflow 在对应 tag 上通过 GitHub OIDC 签名。
 
-截至 2026-11-11，最新正式 Release 为 `v0.1.10`，来源提交是
-`571a5fef119055470d33ff478c0f69ba0524b1c5`；`main` 为
-`1c316b84816a87e6b7b6a8dd3ecac58d30943697`，含 Release 之后的提交。
-`v0.1.10` 安装器及本手册的固定示例都绑定正式 Release，不能替换成更新的 `main` 后继续沿用旧摘要。
+截至 2026-11-26，最新正式 Release 为 `v0.1.12`，来源提交是
+`9ef2afacadc60057d00df0be37ceb1cc72f530cb`；`main` 也指向该提交。
+`v0.1.11` 是保留的不可变历史版本：普通用户安装通过，Linux `--system` 在切换
+`current` 前安全中止；`v0.1.12` 修复后重新发布。
+本手册的固定示例只绑定明确 Release 和提交，不能替换成更新后的 `main` 后继续沿用旧摘要。
 
 ### 当前依赖安全状态
 
-2026-11-11 的独立审计确认，`v0.1.10` 中仍固化的 uv `0.9.18` 命中已知漏洞，
-其中包含官方 critical advisory；旧 NVM 固定 commit 也命中 CNA/CVE 记录。因此
-`v0.1.10` 是带已知依赖风险的历史签名资产，不能继续被无条件描述为当前生产安全基线。
-
-当前候选源码的中央 pin 已落地为 uv `0.13.7`、NVM `v0.41.0`
+`v0.1.12` 的中央 pin 已包含 uv `0.13.7`、NVM `v0.41.0`
 （commit `4e8758a801eea9479b32a904f31093e410ddaba4`）、Node `24.22.2` 和 Go `1.27.3`。
-2026-11-11 已在一次性 Ubuntu 22.04/24.04 ARM64 VM 上完成限定的 user-only 组件升级验收：
-旧 uv/NVM/Node/Go 升级后，第二次运行满足 `changed=0`、`unreachable=0`、`failed=0`；
-严格主机指纹 SSH 后的新 Bash/Zsh 登录版本正确，旧 goenv v2 + Go `1.26.7`、插件及
-自定义 Go 策略 hash 未变，旧 Node `24.11.1` 和托管 Go `1.27.1` 仍可运行，NVM 用户文件保留。
-该结果只覆盖双 Ubuntu ARM64 user-only 组件升级，不替代精确候选 SHA 的完整 VM smoke、
-x86_64/WSL2、Release 打包与实际安装验收。源码修复尚未发布；发布 `v0.1.10` 之后的主线更新
-不会追溯修复已有签名资产。
+2026-11-11 的依赖审计在脚本声明的 17 个目标中完成全部查询，结果为 0 匹配、0 未完成；
+该范围不包含 Ansible collections、预编译二进制、apt/Homebrew、二进制 SBOM 和未登记的传递依赖，
+不能外推为全面无漏洞。`v0.1.10` 仍固定 uv `0.9.18` 和旧 NVM commit，独立审计确认它们
+命中已知漏洞记录，因此不能作为当前生产安全基线，也不推荐用于新安装。`v0.1.10` 及更早版本
+仍是各自固定输入上的历史资产，不会被 `v0.1.12` 追溯修改。
+源码声明、runtime 快照和 CycloneDX 产物的完整口径见
+[依赖审计与 runtime 物料清单](DEPENDENCY_AUDIT.md)。
+
+2026-11-26 对已安装 `v0.1.12` 的一个 Linux ARM64 CPython 3.12 runtime 补做物料审计，
+结果为 26 个目标、2 个受影响、0 个未完成。两个受影响坐标为 Go 标准库 `1.27.3`
+和 runtime pip `24.0`；初次报告的标签展示错误已纠正，不改变坐标和计数。该证据只覆盖
+一个已安装 runtime 快照，不能外推为所有平台或整个系统的全面审计。
+
+官方修复版本已核对为 Go `1.27.4` 和 pip `26.3`。当前未发布候选源码已把默认 Go
+固定为 `1.27.4`，安装器改为固定官方
+`pip-26.3-py3-none-any.whl`，SHA256 为
+`f3b60b20ffaadd4415ed7957212a38ac63fa4c5fa375bd0f4a797777940fad13`。
+截至 2026-11-26，对 Go `1.27.4` 和 pip `26.3` 两个精确坐标的 OSV 查询均为 0 匹配。
+这仍是未发布候选，不能视为已修复正式 `v0.1.12`。ARM64 限定测试用已安装的 `v0.1.12`
+包将 Go 从 `1.27.3` override 到 `1.27.4`，二次 `changed=0`，并保留旧版本、用户
+“禁用工具”策略和旧目录 sentinel；它不构成候选完整验收或复杂 goenv v2 迁移验证。
+脱敏边界见
+[2026-11-26 runtime 安全与 Go patch 记录](../archive/progress/2026-11-26-v012-runtime-security-and-go-patch.md)。
 
 Release 包含三个固定名称资产：
 
@@ -71,11 +84,17 @@ Release 包含三个固定名称资产：
 要求来源为 GitHub Actions 的 `quality`、Python 3.12/3.14 三项检查；`v*` tag 禁止
 更新/删除；`release` Environment 只允许 `v*` tag，要求 `sunpcm` 审批且不允许管理员
 强制绕过；immutable releases、仅 GitHub 官方 Action、完整 SHA pin、Dependabot alerts
-和 security updates 均已启用。这些保护已支撑 `v0.1.9`、`v0.1.10` 的正向发布与审批；
+和 security updates 均已启用。这些保护已支撑 `v0.1.9`–`v0.1.12` 的正向发布与审批；
 标签更新/删除、资产替换和审批绕过的破坏性负例仍未在隔离目标执行，因此不能宣称
 所有拒绝路径已经验收。草稿 PR #2 的检查成功也不能替代每次新 tag、Environment 审批和
 不可变资产的当次验收。详细 API 证据见
 [2026-09-24 发布门禁记录](../archive/progress/2026-09-24-release-gate-manual-vm.md)。
+`v0.1.12` 的签名发布、限定平台安装证据和验证边界见
+[2026-11-11 脱敏历史记录](../archive/progress/2026-11-11-v012-release-install.md)
+、[2026-11-26 x86_64 容器记录](../archive/progress/2026-11-26-v012-amd64-container.md)
+和[2026-11-26 ARM64 真实 VM 记录](../archive/progress/2026-11-26-v012-arm64-vm.md)。
+当前 schema 2、单架构必选校验和可选双架构矩阵规则见
+[跨平台 VM 与正式 Release 验收](PLATFORM_ACCEPTANCE.md)。
 
 以下是维护或重新配置时的清单；账号 2FA/恢复代码不在仓库 API 验证范围内，必须由账户持有人确认。
 
@@ -132,8 +151,8 @@ GitHub Actions 检查，采用 strict latest-code policy，且无 bypass。待�
 - 禁止更新和删除已经推送的 tag。
 - 保持仓库级 immutable releases 启用；它只保护启用后新发布的 Release，历史版本不能追溯变更。
 
-发布后不要复用版本号。`v0.1.2`–`v0.1.10` 均已占用，`v0.1.8` 的 Release 即使取消，
-对应标签也不能复用；需要修复时必须创建经过授权且当前未占用的新版本号。
+发布后不要复用版本号。`v0.1.2`–`v0.1.12` 均已占用，`v0.1.8` 的 Release 即使取消，
+对应标签也不能复用；需要修复时必须重新取得授权，并实时确认新的版本号尚未占用。
 
 ### 5. 收紧 Actions
 
@@ -185,8 +204,8 @@ collections、uv/goenv/Cosign 预编译二进制、apt/Homebrew、二进制 SBOM
 actionlint `1.7.7` 与 gitleaks `8.24.3` 已在 `requirements-dev.txt` 精确固定，其 Go module
 坐标已纳入查询。
 
-2026-11-11 对当前声明覆盖范围的完整查询已完成并以状态 0 退出，当前 OSV 无匹配；该结果
-只适用于上述覆盖范围。任一网络、HTTP、JSON、响应格式或分页查询失败都会标记为“未完成”，
+2026-11-11 对声明覆盖的 17 个目标完成查询并以状态 0 退出，17 个目标均为
+0 匹配、0 未完成；该结果只适用于上述覆盖范围。任一网络、HTTP、JSON、响应格式或分页查询失败都会标记为“未完成”，
 发现有效漏洞、固定值一致性错误或任一未完成查询都会使脚本非零退出。报告仍会保留，工作流
 也会上传报告后显式失败；单次零匹配、查询覆盖有限或查询失败都不能外推为“无漏洞”、完整
 Release 安全认证或整机供应链认证。
@@ -206,7 +225,7 @@ cosign version
 下载同一版本的三个资产：
 
 ```bash
-VERSION=v0.1.10
+VERSION=v0.1.12
 gh release download "${VERSION}" \
   --repo sunpcm/DevOpsToolkit \
   --pattern 'devops-toolkit.tar.gz*' \
@@ -255,7 +274,8 @@ git log -1 --show-signature
 确认工作区为空、测试通过，并核对 tag 指向：
 
 ```bash
-VERSION=v0.1.11  # 截至 2026-11-11 核对未占用；实际发布须另行授权并实时查重
+# 先从已获授权且实时查重的新版本号设置 NEW_VERSION。
+VERSION="${NEW_VERSION:?先设置已授权且未占用的 NEW_VERSION}"
 git fetch --tags origin || exit 1
 RELEASE_SHA="$(git rev-parse HEAD)"
 test -z "$(git status --porcelain)" || exit 1
@@ -270,7 +290,7 @@ git push origin "${VERSION}"
 ```
 
 `git tag -s` 需要提前配置 GPG 或 SSH signing key。不要在签名验证失败时改用未签名 tag 绕过规则。
-打标签和推送前必须取得明确授权；`v0.1.2`–`v0.1.10` 均不可复用。
+打标签和推送前必须取得明确授权并实时查重；`v0.1.2`–`v0.1.12` 均已占用且不可复用。
 
 ## 仍然存在的边界
 
@@ -279,15 +299,16 @@ git push origin "${VERSION}"
 - 安装器本身来自可变的 `main`。高安全环境应先固定并审查安装器提交：
 
 ```bash
-INSTALLER_COMMIT="571a5fef119055470d33ff478c0f69ba0524b1c5"  # v0.1.10 来源提交
+INSTALLER_COMMIT="9ef2afacadc60057d00df0be37ceb1cc72f530cb"  # v0.1.12 来源提交
 curl -fsSLo /tmp/devops-toolkit-install.sh \
   "https://raw.githubusercontent.com/sunpcm/DevOpsToolkit/${INSTALLER_COMMIT}/install.sh"
 printf '%s  %s\n' \
-  '4cc4af56e1a6e828e5386f35488b7e89065b5182a0772951face51cea356101a' \
+  '32d27cdf884a8725254307d7f7ebac871bfe5a3da9ec793ae069f09f296f3a66' \
   /tmp/devops-toolkit-install.sh | sha256sum --check --strict
 less /tmp/devops-toolkit-install.sh
-/bin/bash /tmp/devops-toolkit-install.sh --version v0.1.10
+/bin/bash /tmp/devops-toolkit-install.sh --version v0.1.12
 ```
 
-- 上例 SHA256 来自 `v0.1.10` 来源提交的 `install.sh`，仅适用于该提交；切换版本或提交必须独立复核。
+- 上例 SHA256 来自 `v0.1.12` 来源提交的实际 `install.sh`，并且与最终 tag 内容核对；
+  仅适用于该提交；切换版本或提交必须独立复核。
 - Cosign 信任根和透明日志验证需要网络。网络受限时安装器会安全失败，不会降级为只检查 SHA256。

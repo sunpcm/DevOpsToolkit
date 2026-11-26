@@ -66,7 +66,7 @@ git_user_email: "you@example.com"
 git_editor: nvim
 ```
 
-工具版本均集中配置并按实际版本校验。uv 不执行远程安装脚本，而是按 CPU 架构下载固定版本的官方发布包，先校验仓库内固定的 SHA256，再复制 `uv`/`uvx`。下例与当前候选源码中的中央 pin 一致，但候选修复尚未进入 Release，也不代表已发布的 `v0.1.10` 资产；后者仍固化 uv `0.9.18` 和旧 NVM commit：
+工具版本均集中配置并按实际版本校验。uv 不执行远程安装脚本，而是按 CPU 架构下载固定版本的官方发布包，先校验仓库内固定的 SHA256，再复制 `uv`/`uvx`。下例摘自当前未发布候选源码，其中 Go `1.27.4` 是候选安全修复；正式 `v0.1.12` 发布时 Go 仍为 `1.27.3`：
 
 ```yaml
 uv_version: "0.13.7"
@@ -91,14 +91,31 @@ goenv_artifacts:
     archive: goenv_3.1.4_linux_arm64.tar.gz
     sha256: 990847f599b36a8bf6f933cbc6fe475220813db0d805741e2a9a785ab1ecd162
     binary_sha256: a25cb3515c70c71a0be23539522a7d96009d332a558d82f008f3313eb966b81a
-go_version: "1.27.3"
+go_version: "1.27.4"
 ```
 
-2026-11-11 已在一次性 Ubuntu 22.04/24.04 ARM64 VM 上对上述 uv/NVM/Node/Go pin 完成
-限定的 user-only 组件升级验收：二次运行 `changed=0`、`unreachable=0`、`failed=0`，
+上述 uv `0.13.7`、NVM/Node 与 Go `1.27.3` 已随 `v0.1.12` 签名发布；示例中的
+Go `1.27.4` 只属于当前未发布候选。2026-11-11 曾在一次性 Ubuntu
+22.04/24.04 ARM64 VM 上完成限定的 user-only 组件升级验收：二次运行
+`changed=0`、`unreachable=0`、`failed=0`，
 严格主机指纹 SSH 后的新 Bash/Zsh 登录版本正确，旧 goenv v2 + Go `1.26.7`、插件、
 自定义 Go 策略 hash、旧 Node `24.11.1`/托管 Go `1.27.1` 可执行文件和 NVM 用户文件均保留。
-该结果不替代完整候选、x86_64、WSL2、Release 资产安装或 SSH 双栈故障注入验收。
+2026-11-26 的 x86_64 Ubuntu 24.04 Docker 严格隔离容器则只验证了已安装 `v0.1.12` 签名包的
+user-only Git + uv 子集：首次 `changed=11`，第二次
+`changed=0`、`unreachable=0`、`failed=0`，uv 为 `0.13.7` x86_64。
+Ubuntu 24.04 ARM64 Multipass 真实 VM 也验证了相同的已安装包 Git + uv 子集：
+首次 `changed=11`，第二次 `changed=0`、`unreachable=0`、`failed=0`，uv 为
+`0.13.7` aarch64。
+依赖审计在声明的 17 个目标中为 0 匹配、0 未完成，但不覆盖 collections、预编译二进制、
+apt/Homebrew、二进制 SBOM 和未登记传递依赖；这些组件结果也不替代完整 x86_64 VM/平台、
+WSL2 或已安装包执行完整交互 Playbook、全系统 bootstrap 的验收。
+
+2026-11-26 的 ARM64 runtime 审计发现了正式 `v0.1.12` 的两个受影响坐标：Go 标准库
+`1.27.3` 与 runtime pip `24.0`；审计结果为 26 个目标、2 个受影响、0 个未完成。
+当前未发布候选已改固定 Go `1.27.4` 和 pip `26.3`，精确坐标 OSV 查询均为 0 匹配，
+但候选尚未发布。对已安装 `v0.1.12` 包执行的 Go `1.27.3`→`1.27.4` override patch
+测试在 ARM64 通过，二次运行 `changed=0`，旧版本、用户“禁用工具”策略及旧目录 sentinel
+保留；该测试没有验证复杂 goenv v2 迁移或完整候选。
 
 goenv v3 使用经 SHA256 校验的官方预编译包，安装到当前用户的
 `~/.local/share/devops-toolkit/goenv-bin`；数据和 Go 版本继续使用

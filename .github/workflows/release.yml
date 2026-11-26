@@ -162,6 +162,23 @@ jobs:
           test "$(cat packaged/devops-toolkit/VERSION)" = "${GITHUB_REF_NAME}"
           (cd dist && sha256sum --check devops-toolkit.tar.gz.sha256)
 
+      - name: Generate collection-only release inventory
+        run: |
+          evidence_dir="${RUNNER_TEMP}/release-evidence"
+          mkdir -p "${evidence_dir}"
+          python3 scripts/release-inventory.py \
+            dist/devops-toolkit.tar.gz \
+            --output "${evidence_dir}/devops-toolkit-${GITHUB_REF_NAME}-${GITHUB_SHA}-release-inventory.cdx.json"
+
+      - name: Upload collection-only release inventory
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: release-inventory-${{ github.ref_name }}-${{ github.sha }}
+          path: ${{ runner.temp }}/release-evidence/*.cdx.json
+          if-no-files-found: error
+          # Match the manual VM report and validated collections evidence window.
+          retention-days: 8
+
       - name: Create GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}

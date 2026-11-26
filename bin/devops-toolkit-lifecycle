@@ -1,0 +1,1290 @@
+#!/usr/bin/env python3
+"""Read-only inspection and atomic lifecycle commands for installed releases."""
+
+from __future__ import annotations
+
+import argparse
+import contextlib
+import hashlib
+import json
+import os
+import re
+import signal
+import stat
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+from typing import Any, Iterator
+
+
+sys.dont_write_bytecode = True
+
+ANSIBLE_CORE_VERSION = "2.21.4"
+RECEIPT_NAME = ".install-receipt.json"
+SHA_MARKER_NAME = ".release-sha256"
+COLLECTIONS_READY_NAME = ".collections-ready"
+VERSION_RE = re.compile(r"^v[0-9]+\.[0-9]+\.[0-9]+(?:[._+-][A-Za-z0-9.-]+)?$")
+COLLECTION_COMPONENT_RE = re.compile(r"^[a-z][a-z0-9_]*$")
+RECEIPT_SCHEMA = 1
+MAX_RECEIPT_BYTES = 32 * 1024 * 1024
+SYSTEM_BASE = Path("/opt/devops-toolkit")
+
+
+class LifecycleError(RuntimeError):
+    """A user-facing lifecycle failure with a stable explanation."""
+
+
+class MetadataReadRestricted(LifecycleError):
+    """A lifecycle metadata file is readable only by a privileged account."""
+
+
+def sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def lstat_regular_file(path: Path, label: str) -> os.stat_result:
+    try:
+        entry = path.lstat()
+    except PermissionError as exc:
+        raise MetadataReadRestricted(
+            f"{label}只允许 root 读取：{path}"
+        ) from exc
+    except OSError as exc:
+        raise LifecycleError(f"{label}不存在或不可读取：{path}（{exc}）") from exc
+    if stat.S_ISLNK(entry.st_mode):
+        raise LifecycleError(f"{label}不能是符号链接：{path}")
+    if not stat.S_ISREG(entry.st_mode):
+        raise LifecycleError(f"{label}必须是普通文件：{path}")
+    return entry
+
+
+def read_text_nofollow(path: Path, label: str, limit: int = 1024 * 1024) -> str:
+    entry = lstat_regular_file(path, label)
+    if entry.st_size > limit:
+        raise LifecycleError(f"{label}超过允许大小：{path}")
+    try:
+        return path.read_text(encoding="utf-8")
+    except PermissionError as exc:
+        raise MetadataReadRestricted(
+            f"{label}只允许 root 读取：{path}"
+        ) from exc
+    except (OSError, UnicodeError) as exc:
+        raise LifecycleError(f"无法读取{label}：{path}（{exc}）") from exc
+
+
+def read_json_nofollow(path: Path, label: str) -> dict[str, Any]:
+    try:
+        document = json.loads(read_text_nofollow(path, label))
+    except json.JSONDecodeError as exc:
+        raise LifecycleError(f"{label}不是有效 JSON：{path}") from exc
+    if not isinstance(document, dict):
+        raise LifecycleError(f"{label}必须是 JSON 对象：{path}")
+    return document
+
+
+def default_install_base() -> Path:
+    override = os.environ.get("DEVOPS_TOOLKIT_INSTALL_BASE")
+    if override:
+        return Path(override)
+    installed_root = Path(__file__).resolve().parent.parent
+    if installed_root.parent.name == "releases":
+        return installed_root.parent.parent
+    return Path.home() / ".local" / "share" / "devops-toolkit"
+
+
+def default_bin_dir(base: Path) -> Path:
+    override = os.environ.get("DEVOPS_TOOLKIT_BIN_DIR")
+    if override:
+        return Path(override)
+    if base == SYSTEM_BASE:
+        return Path("/usr/local/bin")
+    return Path.home() / ".local" / "bin"
+
+
+def assert_system_trusted_prefix(path: Path) -> None:
+    if not path.is_absolute() or ".." in path.parts:
+        raise LifecycleError(f"系统安装根必须是绝对路径且不能包含 '..'：{path}")
+    current = Path("/")
+    for part in path.parts[1:]:
+        current /= part
+        if not current.exists() and not current.is_symlink():
+            break
+        try:
+            entry = current.lstat()
+        except OSError as exc:
+            raise LifecycleError(f"无法检查系统安装路径：{current}（{exc}）") from exc
+        if stat.S_ISLNK(entry.st_mode):
+            raise LifecycleError(f"系统安装路径包含符号链接：{current}")
+        if entry.st_uid != 0 or entry.st_mode & 0o022:
+            raise LifecycleError(f"系统安装路径不是 root 持有或可由普通用户写入：{current}")
+
+
+def ensure_install_root(base: Path, install_mode: str, euid: int | None = None) -> None:
+    effective_uid = os.geteuid() if euid is None else euid
+    if not base.is_absolute() or ".." in base.parts:
+        raise LifecycleError(f"安装根必须是绝对路径且不能包含 '..'：{base}")
+    if install_mode == "system":
+        assert_system_trusted_prefix(base.parent)
+        if effective_uid != 0:
+            raise LifecycleError("系统安装只能由 root 修改；本命令不会调用 sudo 提权。")
+    if base.is_symlink():
+        raise LifecycleError(f"安装根不能是符号链接：{base}")
+    if base.exists() and not base.is_dir():
+        raise LifecycleError(f"安装根不是目录：{base}")
+    base.mkdir(mode=0o755, parents=True, exist_ok=True)
+    if install_mode == "system":
+        assert_system_trusted_prefix(base)
+
+
+def current_release_version(base: Path) -> str:
+    validated_install_base(base)
+    current = base / "current"
+    try:
+        entry = current.lstat()
+    except OSError as exc:
+        raise LifecycleError(f"找不到已安装的 current：{current}") from exc
+    if not stat.S_ISLNK(entry.st_mode):
+        raise LifecycleError(f"current 必须是符号链接：{current}")
+    try:
+        target = os.readlink(current)
+    except OSError as exc:
+        raise LifecycleError(f"无法读取 current：{exc}") from exc
+    prefix = "releases/"
+    if not target.startswith(prefix):
+        raise LifecycleError(f"current 必须使用 releases/<VERSION> 相对路径：{target}")
+    version = target[len(prefix) :]
+    if "/" in version or not VERSION_RE.fullmatch(version):
+        raise LifecycleError(f"current 指向无效版本：{target}")
+    return version
+
+
+def validated_install_base(base: Path) -> Path:
+    if not base.is_absolute() or ".." in base.parts:
+        raise LifecycleError(f"安装根必须是绝对路径且不能包含 '..'：{base}")
+    if base.is_symlink():
+        raise LifecycleError(f"安装根不能是符号链接：{base}")
+    if base.exists() and not base.is_dir():
+        raise LifecycleError(f"安装根不是目录：{base}")
+    return base
+
+
+def validated_release_container(base: Path) -> Path:
+    validated_install_base(base)
+    releases = base / "releases"
+    try:
+        entry = releases.lstat()
+    except OSError as exc:
+        raise LifecycleError(f"releases 目录不存在或不可读取：{releases}") from exc
+    if stat.S_ISLNK(entry.st_mode):
+        raise LifecycleError(f"releases 目录不能是符号链接：{releases}")
+    if not stat.S_ISDIR(entry.st_mode):
+        raise LifecycleError(f"releases 路径不是目录：{releases}")
+    return releases
+
+
+def filesystem_forces_system_mode(base: Path, euid: int | None = None) -> bool:
+    effective_uid = os.geteuid() if euid is None else euid
+    if base == SYSTEM_BASE:
+        return True
+    try:
+        owner = base.lstat().st_uid
+    except OSError:
+        return False
+    if effective_uid == 0:
+        return owner == 0
+    return owner != effective_uid
+
+
+def installed_release_path(base: Path, version: str) -> Path:
+    if not VERSION_RE.fullmatch(version):
+        raise LifecycleError(f"版本格式无效：{version}，应类似 v0.1.12。")
+    release = validated_release_container(base) / version
+    try:
+        entry = release.lstat()
+    except OSError as exc:
+        raise LifecycleError(f"版本 {version} 未安装：{release}") from exc
+    if stat.S_ISLNK(entry.st_mode):
+        raise LifecycleError(f"版本目录不能是符号链接：{release}")
+    if not stat.S_ISDIR(entry.st_mode):
+        raise LifecycleError(f"版本路径不是目录：{release}")
+    return release
+
+
+def expected_file_inventory(root: Path, receipt: Path) -> dict[str, dict[str, Any]]:
+    inventory: dict[str, dict[str, Any]] = {}
+    for directory, directories, filenames in os.walk(root, followlinks=False):
+        directory_path = Path(directory)
+        for name in sorted(directories):
+            path = directory_path / name
+            if path.is_symlink():
+                raise LifecycleError(f"Release 目录不能包含符号链接：{path}")
+        directories[:] = [name for name in directories if name != "__pycache__"]
+        for name in sorted(filenames):
+            path = directory_path / name
+            if path == receipt:
+                continue
+            entry = path.lstat()
+            if not stat.S_ISREG(entry.st_mode):
+                raise LifecycleError(f"Release 文件清单只接受普通文件：{path}")
+            relative = path.relative_to(root).as_posix()
+            inventory[relative] = {
+                "sha256": sha256_file(path),
+                "size": entry.st_size,
+                "mode": stat.S_IMODE(entry.st_mode),
+            }
+    return inventory
+
+
+def build_receipt(
+    root: Path,
+    version: str,
+    install_mode: str,
+    archive_sha256: str,
+) -> dict[str, Any]:
+    receipt_path = root / RECEIPT_NAME
+    return {
+        "schema": RECEIPT_SCHEMA,
+        "version": version,
+        "install_mode": install_mode,
+        "archive_sha256": archive_sha256,
+        "ansible_core": ANSIBLE_CORE_VERSION,
+        "verification_scope": (
+            "installed regular-file SHA-256 manifest; source authenticity is "
+            "established only by the installer's Sigstore verification"
+        ),
+        "files": [
+            {"path": path, **metadata}
+            for path, metadata in sorted(
+                expected_file_inventory(root, receipt_path).items()
+            )
+        ],
+    }
+
+
+def verify_manifest(
+    release: Path,
+    version: str,
+    archive_sha256: str,
+) -> dict[str, Any]:
+    receipt_path = release / RECEIPT_NAME
+    try:
+        receipt_document = json.loads(
+            read_text_nofollow(
+                receipt_path,
+                "安装 receipt",
+                limit=MAX_RECEIPT_BYTES,
+            )
+        )
+    except json.JSONDecodeError as exc:
+        raise LifecycleError(f"安装 receipt 不是有效 JSON：{receipt_path}") from exc
+    if not isinstance(receipt_document, dict):
+        raise LifecycleError(f"安装 receipt 必须是 JSON 对象：{receipt_path}")
+    receipt = receipt_document
+    if receipt.get("schema") != RECEIPT_SCHEMA:
+        raise LifecycleError(f"{version} 的 receipt schema 不受支持")
+    if receipt.get("version") != version:
+        raise LifecycleError(f"{version} 的 receipt 版本不匹配")
+    if receipt.get("install_mode") not in {"user", "system"}:
+        raise LifecycleError(f"{version} 的 receipt 安装模式无效")
+    if receipt.get("archive_sha256") != archive_sha256:
+        raise LifecycleError(f"{version} 的 receipt 与 archive SHA 记录不一致")
+    if receipt.get("ansible_core") != ANSIBLE_CORE_VERSION:
+        raise LifecycleError(f"{version} 的 receipt Ansible runtime 版本不匹配")
+    if not isinstance(receipt.get("files"), list):
+        raise LifecycleError(f"{version} 的 receipt 文件清单无效")
+
+    recorded: dict[str, dict[str, Any]] = {}
+    for item in receipt["files"]:
+        if not isinstance(item, dict) or not isinstance(item.get("path"), str):
+            raise LifecycleError(f"{version} 的 receipt 文件项无效")
+        path = item["path"]
+        if (
+            path.startswith("/")
+            or ".." in Path(path).parts
+            or path == RECEIPT_NAME
+            or path in recorded
+        ):
+            raise LifecycleError(f"{version} 的 receipt 包含不安全或重复路径：{path}")
+        digest = item.get("sha256")
+        size = item.get("size")
+        mode = item.get("mode")
+        if (
+            not isinstance(digest, str)
+            or not re.fullmatch(r"[0-9a-f]{64}", digest)
+            or not isinstance(size, int)
+            or size < 0
+            or not isinstance(mode, int)
+            or not 0 <= mode <= 0o7777
+        ):
+            raise LifecycleError(f"{version} 的 receipt 文件元数据无效：{path}")
+        recorded[path] = {"sha256": digest, "size": size, "mode": mode}
+
+    actual = expected_file_inventory(release, receipt_path)
+    missing = sorted(set(recorded) - set(actual))
+    unknown = sorted(set(actual) - set(recorded))
+    if missing:
+        raise LifecycleError(f"{version} 缺少 receipt 记录的文件：{missing[0]}")
+    if unknown:
+        raise LifecycleError(f"{version} 存在 receipt 未记录的普通文件：{unknown[0]}")
+    for relative, expected in recorded.items():
+        if actual[relative] != expected:
+            raise LifecycleError(f"{version} 的文件完整性校验失败：{relative}")
+    return {
+        "mode": "manifest",
+        "install_mode": receipt["install_mode"],
+        "file_count": len(recorded),
+        "status": "complete",
+        "metadata_restricted": False,
+        "scope": (
+            "安装时记录的普通文件 SHA-256 清单；不重新证明 Sigstore 来源，"
+            "目录权限与 receipt 自身只检查可信边界，不是完整密码学证明"
+        ),
+    }
+
+
+def assert_no_symlink_components(root: Path, relative: Path, label: str) -> Path:
+    current = root
+    for part in relative.parts:
+        current /= part
+        try:
+            entry = current.lstat()
+        except OSError as exc:
+            raise LifecycleError(f"{label}不存在或不可读取：{current}（{exc}）") from exc
+        if stat.S_ISLNK(entry.st_mode):
+            raise LifecycleError(f"{label}路径不能包含符号链接：{current}")
+    return current
+
+
+def assert_system_release_trusted(release: Path) -> None:
+    for path in (release, *release.rglob("*")):
+        entry = path.lstat()
+        if entry.st_uid != 0 or entry.st_gid != 0:
+            raise LifecycleError(f"系统 Release 不是 root 持有：{path}")
+        if stat.S_ISLNK(entry.st_mode):
+            raise LifecycleError(f"系统 Release 不能包含符号链接：{path}")
+        if entry.st_mode & 0o022 or not (
+            stat.S_ISDIR(entry.st_mode) or stat.S_ISREG(entry.st_mode)
+        ):
+            raise LifecycleError(f"系统 Release 包含不安全权限或文件类型：{path}")
+
+
+def canonical_collection_name(name: str) -> tuple[str, str]:
+    parts = name.split(".")
+    if len(parts) != 2 or any(
+        not COLLECTION_COMPONENT_RE.fullmatch(part) for part in parts
+    ):
+        raise LifecycleError(f"collection 名称不是规范的 namespace.name：{name}")
+    return parts[0], parts[1]
+
+
+def read_legacy_metadata(
+    path: Path,
+    label: str,
+    *,
+    allow_restricted: bool,
+    limit: int = 1024,
+) -> tuple[str | None, bool]:
+    try:
+        return read_text_nofollow(path, label, limit=limit).strip(), False
+    except MetadataReadRestricted:
+        if not allow_restricted:
+            raise
+        return None, True
+
+
+def verify_collections(
+    release: Path,
+    archive_sha256: str | None,
+    *,
+    allow_restricted_metadata: bool = False,
+) -> tuple[int, list[str]]:
+    ansible_root = assert_no_symlink_components(release, Path("ansible"), "ansible 目录")
+    collections_root = assert_no_symlink_components(
+        release, Path("collections"), "collections 目录"
+    )
+    lock_path = ansible_root / "collections.lock.json"
+    marker_path = collections_root / ".bundled-collections"
+    restricted_checks: list[str] = []
+    ready_sha, ready_restricted = read_legacy_metadata(
+        release / COLLECTIONS_READY_NAME,
+        "collections 就绪 SHA 记录",
+        allow_restricted=allow_restricted_metadata,
+        limit=256,
+    )
+    if ready_restricted:
+        restricted_checks.append(COLLECTIONS_READY_NAME)
+    elif ready_sha is None or not re.fullmatch(r"[0-9a-f]{64}", ready_sha):
+        raise LifecycleError(f"{COLLECTIONS_READY_NAME} 格式无效")
+    elif archive_sha256 is not None and ready_sha != archive_sha256:
+        raise LifecycleError(
+            f"{COLLECTIONS_READY_NAME} 与 archive SHA 记录不一致"
+        )
+
+    try:
+        lock_entry = lock_path.lstat()
+        if stat.S_ISLNK(lock_entry.st_mode) or not stat.S_ISREG(lock_entry.st_mode):
+            raise LifecycleError(f"collection lock 必须是普通文件：{lock_path}")
+        lock_bytes = lock_path.read_bytes()
+        marker_lines = read_text_nofollow(marker_path, "collections 标记").splitlines()
+    except LifecycleError:
+        raise
+    except OSError as exc:
+        raise LifecycleError(f"无法读取 collection 元数据：{exc}") from exc
+    if not marker_lines:
+        raise LifecycleError("collection 标记为空")
+
+    if marker_lines[0].startswith("lock-sha256="):
+        lock_digest = hashlib.sha256(lock_bytes).hexdigest()
+        if marker_lines[0] != f"lock-sha256={lock_digest}":
+            raise LifecycleError("collection lock SHA-256 与标记不一致")
+        try:
+            entries = json.loads(lock_bytes)["collections"]
+            expected = {
+                str(item["name"]): str(item["version"]) for item in entries
+            }
+        except (KeyError, TypeError, ValueError, json.JSONDecodeError) as exc:
+            raise LifecycleError("collection lock 格式无效") from exc
+        expected_lines = [
+            f"{name}={version}" for name, version in sorted(expected.items())
+        ]
+        if marker_lines[1:] != expected_lines:
+            raise LifecycleError("collection 标记与 lock 不一致")
+    else:
+        try:
+            expected = dict(line.split("=", 1) for line in marker_lines)
+        except ValueError as exc:
+            raise LifecycleError("旧版 collection 标记格式无效") from exc
+
+    for name in expected:
+        canonical_collection_name(name)
+
+    actual: dict[str, str] = {}
+    collection_root = assert_no_symlink_components(
+        release, Path("collections/ansible_collections"), "collection 安装目录"
+    )
+    # Dependency fixtures and collection tests may legitimately contain nested
+    # MANIFEST.json files. Keep the safety check over the whole tree, but only
+    # the canonical ansible_collections/<namespace>/<name>/MANIFEST.json entries
+    # represent installed collections.
+    for directory, directories, filenames in os.walk(
+        collection_root, followlinks=False
+    ):
+        directory_path = Path(directory)
+        for name in (*directories, *filenames):
+            path = directory_path / name
+            try:
+                entry = path.lstat()
+            except OSError as exc:
+                raise LifecycleError(f"无法检查 collection 路径：{path}（{exc}）") from exc
+            if stat.S_ISLNK(entry.st_mode):
+                raise LifecycleError(f"collection 目录不能包含符号链接：{path}")
+
+    try:
+        namespace_directories = sorted(collection_root.iterdir())
+    except OSError as exc:
+        raise LifecycleError(f"无法读取 collection 安装目录：{exc}") from exc
+    for namespace_directory in namespace_directories:
+        entry = namespace_directory.lstat()
+        if not stat.S_ISDIR(entry.st_mode):
+            raise LifecycleError(f"collection namespace 必须是目录：{namespace_directory}")
+        if not COLLECTION_COMPONENT_RE.fullmatch(namespace_directory.name):
+            raise LifecycleError(
+                f"collection namespace 名称不规范：{namespace_directory.name}"
+            )
+        try:
+            collection_directories = sorted(namespace_directory.iterdir())
+        except OSError as exc:
+            raise LifecycleError(f"无法读取 collection namespace：{exc}") from exc
+        for collection_directory in collection_directories:
+            entry = collection_directory.lstat()
+            if not stat.S_ISDIR(entry.st_mode):
+                raise LifecycleError(
+                    f"collection 顶层条目必须是目录：{collection_directory}"
+                )
+            if not COLLECTION_COMPONENT_RE.fullmatch(collection_directory.name):
+                raise LifecycleError(
+                    f"collection name 名称不规范：{collection_directory.name}"
+                )
+            manifest = collection_directory / "MANIFEST.json"
+            try:
+                manifest_entry = manifest.lstat()
+            except OSError as exc:
+                raise LifecycleError(
+                    f"顶层 collection 缺少 MANIFEST.json：{collection_directory}"
+                ) from exc
+            if stat.S_ISLNK(manifest_entry.st_mode) or not stat.S_ISREG(
+                manifest_entry.st_mode
+            ):
+                raise LifecycleError(f"collection manifest 必须是普通文件：{manifest}")
+            data = read_json_nofollow(manifest, "collection manifest")
+            try:
+                info = data["collection_info"]
+                namespace = str(info["namespace"])
+                name = str(info["name"])
+                version = str(info["version"])
+            except (KeyError, TypeError) as exc:
+                raise LifecycleError(f"collection manifest 格式无效：{manifest}") from exc
+            if (
+                namespace != namespace_directory.name
+                or name != collection_directory.name
+            ):
+                raise LifecycleError(f"collection manifest 与顶层路径不一致：{manifest}")
+            actual[f"{namespace}.{name}"] = version
+    if actual != expected:
+        raise LifecycleError("已安装 collection 集合或版本与标记不一致")
+    return len(actual), restricted_checks
+
+
+def verify_legacy_release(
+    release: Path,
+    archive_sha256: str | None,
+    install_mode: str,
+    *,
+    allow_restricted_metadata: bool = False,
+    restricted_checks: list[str] | None = None,
+) -> dict[str, Any]:
+    collection_count, collection_restricted = verify_collections(
+        release,
+        archive_sha256,
+        allow_restricted_metadata=allow_restricted_metadata,
+    )
+    restricted = list(restricted_checks or [])
+    restricted.extend(collection_restricted)
+    restricted = list(dict.fromkeys(restricted))
+    version = read_text_nofollow(release / "VERSION", "VERSION", limit=128).strip()
+    if not VERSION_RE.fullmatch(version):
+        raise LifecycleError("旧安装 VERSION 格式无效")
+    if restricted:
+        scope = (
+            "旧安装的 root-only 元数据不属于当前普通用户可读范围；已完成可信 root "
+            "所有权边界、VERSION、CLI 入口、collection lock/marker/manifest 与隔离 "
+            "runtime 检查，但未完成受限 SHA 比对，也不重新证明 Sigstore 来源或全部文件内容"
+        )
+        status = "restricted"
+    else:
+        scope = (
+            "旧安装元数据范围：archive SHA、collections-ready、VERSION、入口、"
+            "collection lock/marker/manifest 与隔离 runtime；未重新校验全部文件内容"
+            "或 Sigstore"
+        )
+        status = "complete"
+    return {
+        "mode": "legacy",
+        "install_mode": install_mode,
+        "file_count": collection_count,
+        "status": status,
+        "metadata_restricted": bool(restricted),
+        "restricted_checks": restricted,
+        "scope": scope,
+    }
+
+
+def assert_runtime_trusted(runtime: Path, install_mode: str) -> None:
+    assert_no_symlink_components(runtime.parent.parent, Path("runtime"), "runtime 目录")
+    if runtime.is_symlink() or not runtime.is_dir():
+        raise LifecycleError(f"隔离 runtime 不是可信目录：{runtime}")
+    if install_mode != "system":
+        return
+    for path in (runtime, *runtime.rglob("*")):
+        entry = path.lstat()
+        if entry.st_uid != 0 or entry.st_gid != 0:
+            raise LifecycleError(f"系统 runtime 不是 root 持有：{path}")
+        if stat.S_ISLNK(entry.st_mode):
+            try:
+                target = path.resolve(strict=True)
+            except (OSError, RuntimeError) as exc:
+                raise LifecycleError(f"系统 runtime 存在失效链接：{path}") from exc
+            if target.is_dir() and not target.is_relative_to(runtime):
+                raise LifecycleError(f"系统 runtime 目录链接逃逸安装根：{path}")
+            assert_system_trusted_prefix(target)
+            continue
+        if entry.st_mode & 0o022 or not (
+            stat.S_ISDIR(entry.st_mode) or stat.S_ISREG(entry.st_mode)
+        ):
+            raise LifecycleError(f"系统 runtime 包含不安全权限或文件类型：{path}")
+
+
+def verify_runtime(base: Path, install_mode: str) -> None:
+    runtime = base / "runtime" / f"ansible-core-{ANSIBLE_CORE_VERSION}"
+    assert_runtime_trusted(runtime, install_mode)
+    ready = read_text_nofollow(
+        runtime / ".ready", "runtime 版本标记", limit=128
+    ).strip()
+    if ready != ANSIBLE_CORE_VERSION:
+        raise LifecycleError(f"隔离 runtime 版本标记不是 {ANSIBLE_CORE_VERSION}")
+    python = runtime / "bin" / "python"
+    python_stat = python.lstat()
+    if not stat.S_ISLNK(python_stat.st_mode) and not stat.S_ISREG(python_stat.st_mode):
+        raise LifecycleError(f"隔离 runtime Python 类型不受支持：{python}")
+    if not python_stat.st_mode & 0o111:
+        raise LifecycleError(f"隔离 runtime Python 不可执行：{python}")
+    commands = [runtime / "bin" / "ansible-playbook", runtime / "bin" / "ansible-galaxy"]
+    for command in commands:
+        entry = command.lstat()
+        if stat.S_ISLNK(entry.st_mode):
+            if install_mode == "system":
+                raise LifecycleError(f"系统 runtime 命令不能是符号链接：{command}")
+            entry = command.stat()
+        if not stat.S_ISREG(entry.st_mode) or not entry.st_mode & 0o111:
+            raise LifecycleError(f"隔离 runtime 命令不可执行：{command}")
+
+    with verification_environment(install_mode) as environment:
+        try:
+            metadata = subprocess.run(
+                [
+                    str(python),
+                    "-I",
+                    "-B",
+                    "-c",
+                    (
+                        "import importlib.metadata; "
+                        'print(importlib.metadata.version("ansible-core"))'
+                    ),
+                ],
+                env=environment,
+                text=True,
+                capture_output=True,
+                check=False,
+                timeout=15,
+            )
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            raise LifecycleError(f"隔离 runtime Python 无法执行：{python}（{exc}）") from exc
+        if (
+            metadata.returncode != 0
+            or metadata.stdout.strip() != ANSIBLE_CORE_VERSION
+        ):
+            raise LifecycleError(
+                f"隔离 runtime 的 ansible-core 包元数据不是 {ANSIBLE_CORE_VERSION}"
+            )
+        for command in commands:
+            try:
+                result = subprocess.run(
+                    [str(command), "--version"],
+                    env=environment,
+                    text=True,
+                    capture_output=True,
+                    check=False,
+                    timeout=15,
+                )
+            except (OSError, subprocess.TimeoutExpired) as exc:
+                raise LifecycleError(f"隔离 runtime 命令无法执行：{command}（{exc}）") from exc
+            output = f"{result.stdout}\n{result.stderr}"
+            if (
+                result.returncode != 0
+                or f"[core {ANSIBLE_CORE_VERSION}]" not in output
+            ):
+                raise LifecycleError(
+                    f"隔离 runtime 命令自检失败：{command.name}，"
+                    f"未报告 ansible-core {ANSIBLE_CORE_VERSION}"
+                )
+
+
+@contextlib.contextmanager
+def verification_environment(install_mode: str) -> Iterator[dict[str, str]]:
+    if install_mode == "system":
+        with tempfile.TemporaryDirectory(
+            prefix="devops-toolkit-verify-", dir="/tmp"
+        ) as home:
+            yield {
+                "HOME": home,
+                "XDG_CACHE_HOME": f"{home}/cache",
+                "XDG_CONFIG_HOME": f"{home}/config",
+                "PATH": "/usr/bin:/bin:/usr/sbin:/sbin",
+                "PYTHONDONTWRITEBYTECODE": "1",
+                "PYTHONNOUSERSITE": "1",
+                "PYTHONSAFEPATH": "1",
+                "ANSIBLE_LOCAL_TEMP": home,
+            }
+        return
+    environment = os.environ.copy()
+    for name in (
+        "PYTHONHOME",
+        "PYTHONPATH",
+        "PYTHONSTARTUP",
+        "PYTHONUSERBASE",
+    ):
+        environment.pop(name, None)
+    environment["PYTHONDONTWRITEBYTECODE"] = "1"
+    environment["PYTHONNOUSERSITE"] = "1"
+    environment["PYTHONSAFEPATH"] = "1"
+    environment.setdefault("ANSIBLE_LOCAL_TEMP", "/tmp")
+    yield environment
+
+
+def verify_release(
+    base: Path,
+    version: str,
+    *,
+    execute_entry: bool = True,
+) -> dict[str, Any]:
+    base = validated_install_base(base)
+    effective_uid = os.geteuid()
+    forced_system = filesystem_forces_system_mode(base, effective_uid)
+    if effective_uid == 0 and not forced_system:
+        raise LifecycleError(
+            "当前安装根不是 root 持有的系统安装；不要以 root 验证用户安装。"
+        )
+    if forced_system:
+        # Establish the root-owned boundary before reading or executing any
+        # release entry, including the receipt. This keeps system verification
+        # available to ordinary users without trusting their HOME or env overrides.
+        assert_system_trusted_prefix(base)
+    release = installed_release_path(base, version)
+    if forced_system:
+        assert_system_release_trusted(release)
+
+    version_text = read_text_nofollow(release / "VERSION", "VERSION", limit=128).strip()
+    if version_text != version:
+        raise LifecycleError(f"版本目录 {version} 内的 VERSION 为 {version_text}")
+
+    receipt = release / RECEIPT_NAME
+    try:
+        receipt.lstat()
+        has_receipt = True
+    except FileNotFoundError:
+        has_receipt = False
+    if has_receipt:
+        archive_sha = read_text_nofollow(
+            release / SHA_MARKER_NAME, "archive SHA 记录", limit=256
+        ).strip()
+        if not re.fullmatch(r"[0-9a-f]{64}", archive_sha):
+            raise LifecycleError(f"{version} 的 archive SHA 记录格式无效")
+        details = verify_manifest(release, version, archive_sha)
+    else:
+        allow_restricted = forced_system and effective_uid != 0
+        archive_sha, archive_restricted = read_legacy_metadata(
+            release / SHA_MARKER_NAME,
+            "archive SHA 记录",
+            allow_restricted=allow_restricted,
+            limit=256,
+        )
+        restricted_checks: list[str] = []
+        if archive_restricted:
+            restricted_checks.append(SHA_MARKER_NAME)
+        elif archive_sha is None or not re.fullmatch(r"[0-9a-f]{64}", archive_sha):
+            raise LifecycleError(f"{version} 的 archive SHA 记录格式无效")
+        details = verify_legacy_release(
+            release,
+            archive_sha,
+            "system" if forced_system else "user",
+            allow_restricted_metadata=allow_restricted,
+            restricted_checks=restricted_checks,
+        )
+
+    install_mode = str(details["install_mode"])
+    if forced_system and install_mode != "system":
+        raise LifecycleError("安装根和 release 所有权要求 system 模式，receipt 不能降级为 user")
+    if effective_uid == 0 and install_mode == "user":
+        raise LifecycleError("不要以 root 执行用户安装的 verify；请去掉 sudo 后重试")
+    if install_mode == "system":
+        assert_system_trusted_prefix(base)
+        assert_system_release_trusted(release)
+    else:
+        releases = base / "releases"
+        if releases.is_symlink() or not releases.is_dir():
+            raise LifecycleError(f"releases 目录不可信：{releases}")
+
+    bin_root = assert_no_symlink_components(release, Path("bin"), "CLI bin 目录")
+    entry = bin_root / "devops-toolkit"
+    entry_stat = entry.lstat()
+    if stat.S_ISLNK(entry_stat.st_mode) or not stat.S_ISREG(entry_stat.st_mode):
+        raise LifecycleError(f"{version} 的 CLI 入口不是普通文件：{entry}")
+    if not entry_stat.st_mode & 0o111:
+        raise LifecycleError(f"{version} 的 CLI 入口不可执行：{entry}")
+    verify_runtime(base, install_mode)
+
+    if execute_entry:
+        with verification_environment(install_mode) as environment:
+            try:
+                result = subprocess.run(
+                    [str(entry), "--version"],
+                    env=environment,
+                    text=True,
+                    capture_output=True,
+                    check=False,
+                    timeout=15,
+                )
+            except (OSError, subprocess.TimeoutExpired) as exc:
+                raise LifecycleError(f"{version} 的 CLI 入口无法执行：{exc}") from exc
+        if result.returncode != 0 or result.stdout.strip() != version:
+            raise LifecycleError(
+                f"{version} 的 CLI 入口自检失败："
+                f"exit={result.returncode}, stdout={result.stdout.strip()!r}"
+            )
+    details["version"] = version
+    details["release"] = str(release)
+    return details
+
+
+def release_versions(base: Path) -> list[str]:
+    base = validated_install_base(base)
+    releases = base / "releases"
+    try:
+        releases.lstat()
+    except FileNotFoundError:
+        return []
+    except OSError as exc:
+        raise LifecycleError(f"releases 目录不可读取：{releases}（{exc}）") from exc
+    validated_release_container(base)
+    result: list[str] = []
+    for path in releases.iterdir():
+        if not VERSION_RE.fullmatch(path.name):
+            continue
+        entry = path.lstat()
+        if stat.S_ISDIR(entry.st_mode) and not stat.S_ISLNK(entry.st_mode):
+            result.append(path.name)
+    return sorted(result, key=version_key)
+
+
+def version_key(version: str) -> tuple[Any, ...]:
+    if not VERSION_RE.fullmatch(version):
+        raise LifecycleError(f"版本格式无效：{version}")
+    match = re.fullmatch(r"v([0-9]+)\.([0-9]+)\.([0-9]+)(.*)", version)
+    if match is None:
+        raise LifecycleError(f"版本格式无效：{version}")
+    suffix = match.group(4)
+    suffix_tokens = tuple(
+        (0, int(token)) if token.isdigit() else (1, token.casefold())
+        for token in re.findall(r"[0-9]+|[A-Za-z]+", suffix)
+    )
+    return (
+        int(match.group(1)),
+        int(match.group(2)),
+        int(match.group(3)),
+        1 if not suffix else 0,
+        suffix_tokens,
+    )
+
+
+def mutation_mode(base: Path, euid: int | None = None) -> str:
+    effective_uid = os.geteuid() if euid is None else euid
+    base = validated_install_base(base)
+    try:
+        base_uid = base.lstat().st_uid
+    except OSError as exc:
+        raise LifecycleError(f"安装根不存在或不可读取：{base}（{exc}）") from exc
+    forced_system = filesystem_forces_system_mode(base, effective_uid)
+    if effective_uid == 0 and base_uid != 0:
+        raise LifecycleError("不要以 root 修改非 root 持有的用户安装；请去掉 sudo 后重试")
+    if forced_system:
+        assert_system_trusted_prefix(base)
+    version = current_release_version(base)
+    release = installed_release_path(base, version)
+    receipt = release / RECEIPT_NAME
+    if forced_system:
+        assert_system_release_trusted(release)
+        if receipt.exists() or receipt.is_symlink():
+            document = read_json_nofollow(receipt, "安装 receipt")
+            receipt_mode = document.get("install_mode")
+            if receipt_mode != "system":
+                raise LifecycleError("系统安装根不能使用声明为 user 的 receipt")
+        mode = "system"
+    elif receipt.exists() and not receipt.is_symlink():
+        document = read_json_nofollow(receipt, "安装 receipt")
+        mode = document.get("install_mode")
+        if mode not in {"user", "system"}:
+            raise LifecycleError("安装 receipt 的 install_mode 无效")
+    else:
+        mode = "user"
+    if mode == "system" and effective_uid != 0:
+        raise LifecycleError("系统安装只能由 root 修改；本命令不会调用 sudo 提权。")
+    if mode == "user" and effective_uid == 0:
+        raise LifecycleError("不要以 root 修改用户安装；请去掉 sudo 后重试")
+    return mode
+
+
+def validated_bin_dir(path: Path, install_mode: str) -> Path:
+    if not path.is_absolute() or ".." in path.parts:
+        raise LifecycleError(f"launcher 目录必须是绝对路径且不能包含 '..'：{path}")
+    if install_mode == "system":
+        assert_system_trusted_prefix(path.parent)
+        if path.is_symlink() or (path.exists() and not path.is_dir()):
+            raise LifecycleError(f"系统 launcher 目录不可信：{path}")
+        if path.exists():
+            entry = path.lstat()
+            if entry.st_uid != 0 or entry.st_mode & 0o022:
+                raise LifecycleError(
+                    f"系统 launcher 目录不是 root 持有或不可由普通用户写入：{path}"
+                )
+    return path
+
+
+class LifecycleInterrupted(LifecycleError):
+    pass
+
+
+def installer_supports_install_lock(installer: Path) -> bool:
+    source = read_text_nofollow(installer, "当前安装 installer", limit=1024 * 1024)
+    return (
+        'LIFECYCLE_PROTOCOL="1"' in source
+        and "acquire_install_lock()" in source
+        and "install_release \"${release_version}\"" in source
+    )
+
+
+def mutation_environment(
+    install_mode: str,
+    base: Path,
+    bin_dir: Path,
+) -> dict[str, str]:
+    if install_mode == "system":
+        environment = {
+            "HOME": "/root",
+            "PATH": "/usr/bin:/bin:/usr/sbin:/sbin",
+            "TMPDIR": "/tmp",
+            "LANG": "C.UTF-8",
+            "LC_ALL": "C.UTF-8",
+        }
+        for name in (
+            "ALL_PROXY",
+            "HTTPS_PROXY",
+            "HTTP_PROXY",
+            "NO_PROXY",
+            "all_proxy",
+            "https_proxy",
+            "http_proxy",
+            "no_proxy",
+        ):
+            if name in os.environ:
+                environment[name] = os.environ[name]
+        if "DEVOPS_TOOLKIT_SYSTEM_PYTHON" in os.environ:
+            # The child installer revalidates this explicit absolute path before
+            # executing it. Preserve only this one opt-in system Python setting;
+            # arbitrary PATH and Python loading variables stay removed.
+            environment["DEVOPS_TOOLKIT_SYSTEM_PYTHON"] = os.environ[
+                "DEVOPS_TOOLKIT_SYSTEM_PYTHON"
+            ]
+    else:
+        environment = os.environ.copy()
+        for name in (
+            "BASH_ENV",
+            "CDPATH",
+            "ENV",
+            "PYTHONHOME",
+            "PYTHONPATH",
+            "PYTHONSTARTUP",
+            "PYTHONUSERBASE",
+        ):
+            environment.pop(name, None)
+        environment["PYTHONNOUSERSITE"] = "1"
+        environment["PYTHONSAFEPATH"] = "1"
+    for name in (
+        "DEVOPS_TOOLKIT_COSIGN_BASE",
+        "DEVOPS_TOOLKIT_DOWNLOAD_BASE",
+        "DEVOPS_TOOLKIT_VERSION",
+    ):
+        environment.pop(name, None)
+    environment["DEVOPS_TOOLKIT_INSTALL_BASE"] = str(base)
+    environment["DEVOPS_TOOLKIT_BIN_DIR"] = str(bin_dir)
+    return environment
+
+
+@contextlib.contextmanager
+def install_lock(base: Path, install_mode: str) -> Iterator[None]:
+    ensure_install_root(base, install_mode)
+    lock = base / ".install.lock"
+    if lock.is_symlink():
+        raise LifecycleError(f"安装锁路径不能是符号链接：{lock}")
+    try:
+        lock.mkdir(mode=0o700)
+    except FileExistsError as exc:
+        owner = lock / "owner"
+        detail = ""
+        if owner.is_file() and not owner.is_symlink():
+            try:
+                detail = owner.read_text(encoding="utf-8").strip()
+            except OSError:
+                pass
+        if detail:
+            detail = f"\n锁信息：{detail}"
+        raise LifecycleError(
+            "同一安装根已有安装或状态变更正在运行。"
+            f"{detail}\n安装器不会自动删除未知锁。请先用 ps -p <PID> 核实进程状态；"
+            f"确认已退出后，人工把 {lock} 移到单独的恢复目录，再重试。"
+        ) from exc
+    token = f"{os.getpid()}-{os.urandom(16).hex()}"
+    owner = lock / "owner"
+    owner.write_text(
+        json.dumps(
+            {
+                "pid": os.getpid(),
+                "token": token,
+                "install_base": str(base),
+                "command": " ".join(sys.argv),
+            },
+            ensure_ascii=False,
+            sort_keys=True,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    owner.chmod(0o600)
+
+    previous_handlers: dict[int, Any] = {}
+
+    def interrupt(signum: int, _frame: Any) -> None:
+        raise LifecycleInterrupted(f"收到信号 {signum}，操作已中断")
+
+    for signum in (signal.SIGHUP, signal.SIGTERM, signal.SIGQUIT):
+        previous_handlers[signum] = signal.getsignal(signum)
+        signal.signal(signum, interrupt)
+    try:
+        yield
+    finally:
+        for signum, handler in previous_handlers.items():
+            signal.signal(signum, handler)
+        try:
+            current = json.loads(read_text_nofollow(owner, "安装锁 owner"))
+        except (LifecycleError, json.JSONDecodeError):
+            current = {}
+        if current.get("token") == token:
+            owner.unlink(missing_ok=True)
+            try:
+                lock.rmdir()
+            except OSError as exc:
+                print(
+                    f"警告：安装已完成，但无法移除锁目录 {lock}：{exc}",
+                    file=sys.stderr,
+                )
+
+
+def atomic_switch_current(base: Path, version: str) -> None:
+    current = base / "current"
+    temporary = base / f".current.rollback.{os.getpid()}"
+    if temporary.exists() or temporary.is_symlink():
+        raise LifecycleError(f"回滚临时链接已存在：{temporary}")
+    old_umask = os.umask(0o022)
+    try:
+        temporary.symlink_to(f"releases/{version}")
+        os.replace(temporary, current)
+    finally:
+        os.umask(old_umask)
+        temporary.unlink(missing_ok=True)
+
+
+def launcher_is_valid(base: Path, bin_dir: Path) -> None:
+    launcher = bin_dir / "devops-toolkit"
+    expected = f"{base / 'current'}/bin/devops-toolkit"
+    try:
+        entry = launcher.lstat()
+    except OSError as exc:
+        raise LifecycleError(f"找不到已安装 launcher：{launcher}") from exc
+    if not stat.S_ISLNK(entry.st_mode):
+        raise LifecycleError(f"launcher 必须是符号链接：{launcher}")
+    if os.readlink(launcher) != expected:
+        raise LifecycleError(f"launcher 没有指向 current 入口：{launcher}")
+
+
+def command_versions(args: argparse.Namespace) -> int:
+    base = Path(args.install_base)
+    versions = release_versions(base)
+    if not versions:
+        print(f"未发现已安装版本：{base / 'releases'}")
+        return 0
+    try:
+        current = current_release_version(base)
+    except LifecycleError:
+        current = ""
+    for version in versions:
+        release = base / "releases" / version
+        receipt = "manifest" if (release / RECEIPT_NAME).is_file() else "legacy-metadata"
+        marker = "*" if version == current else " "
+        print(f"{marker} {version}\t{receipt}")
+    if not current:
+        print("警告：current 不存在或无效。", file=sys.stderr)
+    return 0
+
+
+def command_verify(args: argparse.Namespace) -> int:
+    base = Path(args.install_base)
+    version = args.version or current_release_version(base)
+    details = verify_release(base, version)
+    if details.get("metadata_restricted"):
+        restricted = "、".join(details.get("restricted_checks", []))
+        print(
+            f"验证受限：{version}（{details['mode']}，"
+            f"{details['file_count']} 个 collection）"
+        )
+        print(f"未完成的检查：{restricted or '旧安装 root-only 元数据'}。")
+        print(f"已完成范围：{details['scope']}。")
+        print(
+            "结论：本次没有通过完整验证。请在受控终端以 root 重新执行同一 "
+            "verify 命令；本命令不会自动提权。"
+        )
+        return 2
+    print(
+        f"验证通过：{version}（{details['mode']}，"
+        f"{details['file_count']} 个文件/元数据项）"
+    )
+    print(f"检查范围：{details['scope']}。")
+    return 0
+
+
+def command_rollback(args: argparse.Namespace) -> int:
+    base = Path(args.install_base)
+    mode = mutation_mode(base)
+    bin_dir = validated_bin_dir(Path(args.bin_dir), mode)
+    previous = current_release_version(base)
+    launcher_is_valid(base, bin_dir)
+    with install_lock(base, mode):
+        # Re-read after acquiring the mutex so a competing successful install cannot
+        # turn this rollback into a switch based on stale state.
+        previous = current_release_version(base)
+        launcher_is_valid(base, bin_dir)
+        verify_release(base, args.version)
+        switched = False
+        try:
+            atomic_switch_current(base, args.version)
+            switched = True
+            verify_release(base, args.version)
+        except BaseException:
+            if switched:
+                try:
+                    atomic_switch_current(base, previous)
+                except LifecycleError as rollback_error:
+                    raise LifecycleError(
+                        "回滚后验证失败，且无法恢复原 current；"
+                        f"目标版本已预先验证，请人工检查 {base / 'current'}：{rollback_error}"
+                    ) from rollback_error
+            raise
+    print(f"已原子回滚：{previous} -> {args.version}")
+    print("旧 release 与 runtime 均保留；本命令没有卸载或清理用户数据。")
+    return 0
+
+
+def command_update(args: argparse.Namespace) -> int:
+    base = Path(args.install_base)
+    mode = mutation_mode(base)
+    bin_dir = validated_bin_dir(Path(args.bin_dir), mode)
+    current_version = current_release_version(base)
+    launcher_is_valid(base, bin_dir)
+    details = verify_release(base, current_version)
+    verified_release = Path(details["release"])
+    installer = verified_release / "install.sh"
+    entry = installer.lstat()
+    if stat.S_ISLNK(entry.st_mode) or not stat.S_ISREG(entry.st_mode):
+        raise LifecycleError(f"当前安装的可信 installer 不是普通文件：{installer}")
+    if mode == "system":
+        entry = installer.stat()
+        if entry.st_uid != 0 or entry.st_mode & 0o022:
+            raise LifecycleError("系统安装的本地 installer 所有权或权限不可信")
+    if not installer_supports_install_lock(installer):
+        raise LifecycleError(
+            "当前安装版本不包含同安装根锁协议，不能安全 update。"
+            "请使用你独立验证过的新版可信 installer，从官方签名 Release 安装到"
+            "明确支持 lifecycle 命令的新版本；若 current 已回滚到旧版，"
+            "再用可信新版 installer 前滚。不要仅重新安装当前旧版本。"
+        )
+    command = [
+        "/bin/bash" if mode == "system" else "bash",
+        str(installer),
+        f"--{mode}",
+        "--no-run",
+    ]
+    if args.version:
+        command.extend(["--version", args.version])
+    environment = mutation_environment(mode, base, bin_dir)
+    print(
+        f"使用当前已安装的 {current_version} installer 执行签名 Release 更新"
+        + (f"到 {args.version}。" if args.version else "到最新签名 Release。")
+    )
+    try:
+        result = subprocess.run(command, env=environment, check=False)
+    except OSError as exc:
+        raise LifecycleError(f"无法执行本地 installer：{exc}") from exc
+    if result.returncode != 0:
+        raise LifecycleError(
+            f"更新未完成（installer exit={result.returncode}）。"
+            "请按 installer 输出的恢复提示重试；不要删除未知 release/runtime。"
+        )
+    new_version = current_release_version(base)
+    try:
+        new_details = verify_release(base, new_version)
+    except BaseException as update_error:
+        # The installer releases the shared lock before returning. Reacquire it
+        # and restore the old current only if no newer compliant process moved
+        # current again in the meantime.
+        restored = False
+        detail = ""
+        try:
+            with install_lock(base, mode):
+                if current_release_version(base) == new_version:
+                    verify_release(base, current_version)
+                    atomic_switch_current(base, current_version)
+                    verify_release(base, current_version)
+                    restored = True
+                else:
+                    detail = "current 已被另一个进程改变，未覆盖其结果"
+        except BaseException as restore_error:
+            detail = f"恢复旧 current 失败：{restore_error}"
+        if restored:
+            raise LifecycleError(
+                f"更新后的 {new_version} 自检失败，已原子恢复 {current_version}："
+                f"{update_error}"
+            ) from update_error
+        raise LifecycleError(
+            f"更新后的 {new_version} 自检失败，且未自动恢复："
+            f"{update_error}；{detail or '请人工检查 current'}"
+        ) from update_error
+    print(f"更新完成：{current_version} -> {new_version}；历史 release 已保留。")
+    print(f"当前验证范围：{new_details['scope']}。")
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="devops-toolkit",
+        description="DevOpsToolkit 安装生命周期管理（只读检查与原子切换）",
+    )
+    parser.add_argument(
+        "--install-base",
+        default=str(default_install_base()),
+        help="安装根；默认根据当前已安装 release 推导",
+    )
+    parser.add_argument(
+        "--bin-dir",
+        default=None,
+        help="launcher 目录；默认 user=~/.local/bin，system=/usr/local/bin",
+    )
+    subparsers = parser.add_subparsers(dest="command", required=True)
+
+    versions = subparsers.add_parser("versions", help="只读列出已安装版本")
+    versions.set_defaults(handler=command_versions)
+
+    verify = subparsers.add_parser("verify", help="只读验证当前或指定版本")
+    verify.add_argument("version", nargs="?", help="默认验证 current")
+    verify.set_defaults(handler=command_verify)
+
+    update = subparsers.add_parser(
+        "update", help="调用当前已安装 installer，从签名 Release 更新"
+    )
+    update.add_argument("version", nargs="?", help="默认更新到 latest")
+    update.set_defaults(handler=command_update)
+
+    rollback = subparsers.add_parser(
+        "rollback", help="验证后把 current 原子切回指定已安装版本"
+    )
+    rollback.add_argument("version")
+    rollback.set_defaults(handler=command_rollback)
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if args.bin_dir is None:
+        args.bin_dir = str(default_bin_dir(Path(args.install_base)))
+    try:
+        return int(args.handler(args))
+    except (LifecycleError, OSError, KeyboardInterrupt) as exc:
+        print(f"错误：{exc}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

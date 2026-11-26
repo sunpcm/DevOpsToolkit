@@ -8,36 +8,52 @@ readonly BUNDLE_NAME="${ARCHIVE_NAME}.sigstore.json"
 readonly COSIGN_VERSION="v3.1.1"
 readonly ANSIBLE_CORE_VERSION="2.21.4"
 readonly ANSIBLE_CORE_PIP_SPEC="ansible-core==${ANSIBLE_CORE_VERSION}"
+readonly RUNTIME_PIP_VERSION="26.3"
+readonly RUNTIME_PIP_WHEEL_URL="https://files.pythonhosted.org/packages/07/25/ee8c38ae72d66b844ce8eb9711ba905dba21ca1a8a0c960057c41cd23337/pip-26.3-py3-none-any.whl"
+readonly RUNTIME_PIP_WHEEL_SHA256="f3b60b20ffaadd4415ed7957212a38ac63fa4c5fa375bd0f4a797777940fad13"
 readonly MAX_DOWNLOAD_BYTES=$((512 * 1024 * 1024))
 readonly MAX_EXTRACT_BYTES=$((1024 * 1024 * 1024))
 readonly MAX_ARCHIVE_MEMBERS=20000
+readonly LIFECYCLE_PROTOCOL="1"
 
 INSTALL_MODE=""
 REQUESTED_VERSION="${DEVOPS_TOOLKIT_VERSION:-}"
 RUN_AFTER_INSTALL=true
 TEMP_DIR=""
 CONTROLLER_PYTHON=""
+INSTALL_LOCK_OWNED=false
+INSTALL_LOCK_TOKEN=""
+RUNTIME_CREATED_DIR=""
+RUNTIME_PIP_WHEEL_PATH=""
+RELEASE_STAGING_DIR=""
+RELEASE_STAGING_MARKER=""
+INSTALLED_LAUNCHER=""
 
 usage() {
   cat <<'EOF'
-DevOpsToolkit installer
+DevOpsToolkit 安装器
 
-Usage:
+用法：
   install.sh [--version v0.1.0] [--no-run] [--user|--system]
 
-Options:
-  --version VERSION  Install a specific GitHub Release tag.
-  --no-run           Install only; do not launch the interactive wizard.
-  --user             Install below ~/.local without privilege escalation.
-  --system           Install below /opt and /usr/local/bin; requires root.
-  --capabilities-json  Print machine-readable installer capabilities; no changes.
-  -h, --help         Show this help.
+选项：
+  --version VERSION    安装指定 GitHub Release tag。
+  --no-run             只安装，不启动交互向导。
+  --user               安装到 ~/.local，不提权。
+  --system             安装到 /opt 与 /usr/local/bin，需要 root。
+  --capabilities-json  输出机器可读能力，不修改系统。
+  -h, --help           显示帮助。
 
-Environment:
-  DEVOPS_TOOLKIT_VERSION        Alternative to --version.
-  DEVOPS_TOOLKIT_DOWNLOAD_BASE  Override the release asset directory (testing/mirror).
-  DEVOPS_TOOLKIT_COSIGN_BASE    Override the pinned Cosign asset directory (mirror).
-  DEVOPS_TOOLKIT_SYSTEM_PYTHON  Trusted absolute Python path for --system (default: /usr/bin/python3).
+环境变量：
+  DEVOPS_TOOLKIT_VERSION        等价于 --version。
+  DEVOPS_TOOLKIT_DOWNLOAD_BASE  覆盖 Release 资产目录（镜像/测试）；签名仍强制验证。
+  DEVOPS_TOOLKIT_COSIGN_BASE    覆盖固定 Cosign 资产目录（镜像）。
+  DEVOPS_TOOLKIT_SYSTEM_PYTHON  系统模式的绝对可信 Python 路径。
+
+安全边界：
+  同一安装根用原子目录锁串行化。安装器不会调用 sudo，不会自动删除未知 release、
+  runtime、current 或用户数据；失败时 current 保持原版本。SIGKILL 无法执行清理，
+  此时会留下带 PID/token 的锁，需人工核实进程已退出后按错误提示恢复。
 EOF
 }
 
@@ -55,9 +71,53 @@ effective_uid() {
 }
 
 cleanup() {
+  local status
+  status=$?
   if [[ -n "${TEMP_DIR}" && -d "${TEMP_DIR}" ]]; then
     rm -rf "${TEMP_DIR}"
   fi
+  if [[ -n "${RUNTIME_CREATED_DIR}" && -d "${RUNTIME_CREATED_DIR}" && \
+        ! -L "${RUNTIME_CREATED_DIR}" ]]; then
+    local runtime_owner="${RUNTIME_CREATED_DIR}/.install-runtime-owner"
+    local runtime_token=""
+    if [[ -f "${runtime_owner}" && ! -L "${runtime_owner}" ]]; then
+      runtime_token="$(sed -n 's/^token=//p' "${runtime_owner}" | head -n 1)"
+    fi
+    if [[ "${runtime_token}" == "${INSTALL_LOCK_TOKEN}" ]]; then
+      rm -rf "${RUNTIME_CREATED_DIR}"
+    fi
+  fi
+  if [[ -n "${RELEASE_STAGING_MARKER}" && -f "${RELEASE_STAGING_MARKER}" && \
+        ! -L "${RELEASE_STAGING_MARKER}" ]]; then
+    local stage_token=""
+    stage_token="$(sed -n 's/^token=//p' "${RELEASE_STAGING_MARKER}" | head -n 1)"
+    if [[ "${stage_token}" == "${INSTALL_LOCK_TOKEN}" && \
+          "${RELEASE_STAGING_DIR}" == "$(toolkit_base_dir)/releases"/.install-* && \
+          -d "${RELEASE_STAGING_DIR}" && ! -L "${RELEASE_STAGING_DIR}" ]]; then
+      rm -rf "${RELEASE_STAGING_DIR}"
+    fi
+    rm -f "${RELEASE_STAGING_MARKER}"
+  fi
+  if [[ "${INSTALL_LOCK_OWNED}" == true ]]; then
+    local lock_dir owner_file current_token
+    lock_dir="$(toolkit_base_dir)/.install.lock"
+    owner_file="${lock_dir}/owner"
+    if [[ -f "${owner_file}" && ! -L "${owner_file}" ]]; then
+      current_token="$(sed -n 's/^token=//p' "${owner_file}" | head -n 1)"
+      if [[ "${current_token}" == "${INSTALL_LOCK_TOKEN}" ]]; then
+        rm -f "${owner_file}"
+        rmdir "${lock_dir}" 2>/dev/null || \
+          printf '警告：无法移除安装锁目录 %s，请人工检查。\n' "${lock_dir}" >&2
+      fi
+    fi
+    INSTALL_LOCK_OWNED=false
+  fi
+  return "${status}"
+}
+
+on_signal() {
+  local status="$1"
+  exit "${status}"
 }
 
 parse_args() {
@@ -97,7 +157,7 @@ parse_args() {
     esac
   done
 
-  if [[ -n "${REQUESTED_VERSION}" && ! "${REQUESTED_VERSION}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([._-][A-Za-z0-9.-]+)?$ ]]; then
+  if [[ -n "${REQUESTED_VERSION}" && ! "${REQUESTED_VERSION}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([._+-][A-Za-z0-9.-]+)?$ ]]; then
     fail "版本格式无效：${REQUESTED_VERSION}，应类似 v0.1.0。"
   fi
 
@@ -114,6 +174,19 @@ parse_args() {
   if [[ "${INSTALL_MODE}" == "system" ]]; then
     # Do not let a sudo-inherited, user-writable PATH supply root-run commands.
     PATH="/usr/bin:/bin:/usr/sbin:/sbin"
+    HOME="/root"
+    TMPDIR="/tmp"
+    unset BASH_ENV CDPATH ENV GIT_CONFIG_COUNT GIT_CONFIG_GLOBAL \
+      GIT_CONFIG_NOSYSTEM GIT_CONFIG_PARAMETERS GIT_CONFIG_SYSTEM \
+      PIP_CONFIG_FILE PIP_DISABLE_PIP_VERSION_CHECK PIP_EXTRA_INDEX_URL \
+      PIP_FIND_LINKS PIP_INDEX_URL PIP_NO_CACHE_DIR PIP_NO_INDEX \
+      PIP_PREFIX PIP_TARGET PIP_TRUSTED_HOST PYTHONHOME PYTHONPATH \
+      PYTHONSTARTUP PYTHONUSERBASE SSL_CERT_DIR SSL_CERT_FILE \
+      XDG_CACHE_HOME XDG_CONFIG_HOME
+    export PATH
+    export HOME TMPDIR
+    export PYTHONNOUSERSITE=1
+    export PYTHONSAFEPATH=1
   fi
 }
 
@@ -306,38 +379,292 @@ for tree in (base / "runtime", base / "tools"):
 PY
 }
 
+validate_system_bin_dir() {
+  [[ "${INSTALL_MODE}" == "system" ]] || return 0
+  "${CONTROLLER_PYTHON}" -I - "$1" <<'PY'
+import stat
+import sys
+from pathlib import Path
+
+bin_dir = Path(sys.argv[1])
+if not bin_dir.is_absolute() or ".." in bin_dir.parts:
+    raise SystemExit("system launcher directory must be absolute without '..'")
+
+current = Path("/")
+for part in bin_dir.parts[1:]:
+    current /= part
+    try:
+        entry = current.lstat()
+    except FileNotFoundError:
+        break
+    except OSError as exc:
+        raise SystemExit(f"cannot inspect system launcher path: {current}: {exc}")
+    if stat.S_ISLNK(entry.st_mode):
+        raise SystemExit(f"system launcher path contains symlink: {current}")
+    if entry.st_uid != 0 or entry.st_mode & 0o022:
+        raise SystemExit(
+            f"system launcher path is not root-owned and non-writable: {current}"
+        )
+    if not stat.S_ISDIR(entry.st_mode):
+        raise SystemExit(f"system launcher path is not a directory: {current}")
+
+if bin_dir.exists() and not bin_dir.is_dir():
+    raise SystemExit(f"system launcher directory is not a directory: {bin_dir}")
+PY
+}
+
 managed_runtime_valid() {
-  local runtime_dir version
-  runtime_dir="$(managed_runtime_dir)"
+  local runtime_dir="${1:-$(managed_runtime_dir)}" version core_version
   [[ -f "${runtime_dir}/.ready" && -x "${runtime_dir}/bin/ansible-playbook" && \
-     -x "${runtime_dir}/bin/ansible-galaxy" ]] || return 1
+     -x "${runtime_dir}/bin/ansible-galaxy" && \
+     -x "${runtime_dir}/bin/python" ]] || return 1
   [[ "$(cat "${runtime_dir}/.ready")" == "${ANSIBLE_CORE_VERSION}" ]] || return 1
-  version="$(ANSIBLE_LOCAL_TEMP="${TEMP_DIR:-${TMPDIR:-/tmp}}" \
-    "${runtime_dir}/bin/ansible-playbook" --version 2>/dev/null | \
-    sed -nE '1s/.*\[core ([0-9]+\.[0-9]+\.[0-9]+)\].*/\1/p')"
-  [[ "${version}" == "${ANSIBLE_CORE_VERSION}" ]]
+  core_version="$(env \
+    -u PYTHONHOME -u PYTHONPATH -u PYTHONSTARTUP -u PYTHONUSERBASE \
+    PYTHONNOUSERSITE=1 PYTHONSAFEPATH=1 PYTHONDONTWRITEBYTECODE=1 \
+    "${runtime_dir}/bin/python" -I -B -c \
+      'import importlib.metadata; print(importlib.metadata.version("ansible-core"))' \
+      2>/dev/null)" || return 1
+  [[ "${core_version}" == "${ANSIBLE_CORE_VERSION}" ]] || return 1
+  for command in ansible-playbook ansible-galaxy; do
+    version="$(env \
+      -u PYTHONHOME -u PYTHONPATH -u PYTHONSTARTUP -u PYTHONUSERBASE \
+      PYTHONNOUSERSITE=1 PYTHONSAFEPATH=1 PYTHONDONTWRITEBYTECODE=1 \
+      ANSIBLE_LOCAL_TEMP="${TEMP_DIR:-${TMPDIR:-/tmp}}" \
+      "${runtime_dir}/bin/${command}" --version 2>/dev/null | \
+      sed -nE '1s/.*\[core ([0-9]+\.[0-9]+\.[0-9]+)\].*/\1/p')"
+    [[ "${version}" == "${ANSIBLE_CORE_VERSION}" ]] || return 1
+  done
+}
+
+managed_runtime_pip_valid() {
+  local runtime_dir="${1:-$(managed_runtime_dir)}" pip_version
+  [[ -x "${runtime_dir}/bin/python" ]] || return 1
+  # Do not execute a distro-seeded or otherwise obsolete pip merely to inspect
+  # its version. Metadata lookup cannot honor PIP_TARGET/PIP_PREFIX or cause
+  # installation side effects.
+  pip_version="$(env \
+    -u PYTHONHOME -u PYTHONPATH -u PYTHONSTARTUP -u PYTHONUSERBASE \
+    PYTHONNOUSERSITE=1 PYTHONSAFEPATH=1 PYTHONDONTWRITEBYTECODE=1 \
+    "${runtime_dir}/bin/python" -I -B -c \
+      'import importlib.metadata; print(importlib.metadata.version("pip"))' \
+      2>/dev/null)" || return 1
+  [[ "${pip_version}" == "${RUNTIME_PIP_VERSION}" ]]
+}
+
+prepare_runtime_pip_wheel() {
+  local tools_dir cache_tmp cached_wheel actual_sha
+  tools_dir="$(toolkit_base_dir)/tools"
+  cached_wheel="${tools_dir}/pip-${RUNTIME_PIP_VERSION}-py3-none-any.whl"
+  validate_system_install_paths || \
+    fail "系统 tools 目录权限不安全，拒绝使用 Pip wheel 缓存。"
+  if [[ -f "${cached_wheel}" ]] && \
+    [[ "$(calculate_sha256 "${cached_wheel}")" == "${RUNTIME_PIP_WHEEL_SHA256}" ]]; then
+    RUNTIME_PIP_WHEEL_PATH="${cached_wheel}"
+    info "复用已校验的 Pip ${RUNTIME_PIP_VERSION}"
+    return 0
+  fi
+  info "下载并校验 Pip ${RUNTIME_PIP_VERSION} 官方 wheel"
+  curl_download "${RUNTIME_PIP_WHEEL_URL}" "${TEMP_DIR}/pip-${RUNTIME_PIP_VERSION}.whl"
+  actual_sha="$(calculate_sha256 "${TEMP_DIR}/pip-${RUNTIME_PIP_VERSION}.whl")"
+  [[ "${actual_sha}" == "${RUNTIME_PIP_WHEEL_SHA256}" ]] || \
+    fail "Pip ${RUNTIME_PIP_VERSION} wheel SHA256 校验失败，拒绝执行下载内容。"
+  mkdir -p "${tools_dir}"
+  if [[ "${INSTALL_MODE}" == "system" ]]; then
+    chmod 0755 "$(toolkit_base_dir)" "${tools_dir}"
+  else
+    chmod 0700 "${tools_dir}"
+  fi
+  cache_tmp="${tools_dir}/.pip-${RUNTIME_PIP_VERSION}-$$"
+  cp "${TEMP_DIR}/pip-${RUNTIME_PIP_VERSION}.whl" "${cache_tmp}"
+  if [[ "${INSTALL_MODE}" == "system" ]]; then
+    chown 0:0 "${cache_tmp}"
+    chmod 0644 "${cache_tmp}"
+  else
+    chmod 0600 "${cache_tmp}"
+  fi
+  "${CONTROLLER_PYTHON}" -I - "${cache_tmp}" "${cached_wheel}" <<'PY'
+import os
+import sys
+
+os.replace(sys.argv[1], sys.argv[2])
+PY
+  validate_system_install_paths || \
+    fail "写入 Pip wheel 缓存后系统 tools 目录权限不安全。"
+  RUNTIME_PIP_WHEEL_PATH="${cached_wheel}"
+}
+
+runtime_pip_environment() {
+  local pip_home="${TEMP_DIR:-${TMPDIR:-/tmp}}/pip-environment"
+  local runtime_path="/usr/bin:/bin:/usr/sbin:/sbin"
+  local -a environment=(
+    "HOME=${pip_home}/home"
+    "XDG_CACHE_HOME=${pip_home}/cache"
+    "XDG_CONFIG_HOME=${pip_home}/config"
+    "TMPDIR=${pip_home}/tmp"
+    "PATH=${runtime_path}"
+    "LANG=C"
+    "LC_ALL=C"
+    "PYTHONDONTWRITEBYTECODE=1"
+    "PYTHONNOUSERSITE=1"
+    "PYTHONSAFEPATH=1"
+    "PIP_CONFIG_FILE=/dev/null"
+    "PIP_DISABLE_PIP_VERSION_CHECK=1"
+  )
+  mkdir -p \
+    "${pip_home}/home" \
+    "${pip_home}/cache" \
+    "${pip_home}/config" \
+    "${pip_home}/tmp"
+  chmod 0700 "${pip_home}" "${pip_home}/home" "${pip_home}/cache" \
+    "${pip_home}/config" "${pip_home}/tmp"
+
+  # The pinned wheel and package indexes still need normal egress. Preserve
+  # proxy routing explicitly while dropping every other inherited PIP_* or
+  # Python policy variable. CA overrides are deliberately not inherited in
+  # system mode because sudo-inherited trust stores are root-privileged input.
+  for proxy_name in \
+    ALL_PROXY HTTPS_PROXY HTTP_PROXY NO_PROXY \
+    all_proxy https_proxy http_proxy no_proxy; do
+    case "${proxy_name}" in
+      ALL_PROXY) proxy_value="${ALL_PROXY-}" ;;
+      HTTPS_PROXY) proxy_value="${HTTPS_PROXY-}" ;;
+      HTTP_PROXY) proxy_value="${HTTP_PROXY-}" ;;
+      NO_PROXY) proxy_value="${NO_PROXY-}" ;;
+      all_proxy) proxy_value="${all_proxy-}" ;;
+      https_proxy) proxy_value="${https_proxy-}" ;;
+      http_proxy) proxy_value="${http_proxy-}" ;;
+      no_proxy) proxy_value="${no_proxy-}" ;;
+    esac
+    if [[ -n "${proxy_value}" ]]; then
+      environment+=("${proxy_name}=${proxy_value}")
+    fi
+  done
+  /usr/bin/env -i "${environment[@]}" "$@"
+}
+
+bootstrap_runtime_pip() {
+  local runtime_dir="$1" wheel_path="$2"
+  # -I ignores ambient Python loading variables; -B prevents bytecode writes.
+  # The verified wheel is imported directly into the target interpreter before
+  # it installs itself, so distro-seeded or obsolete pip is never executed.
+  runtime_pip_environment \
+    "${runtime_dir}/bin/python" -I -B - "${wheel_path}" <<'PY'
+import runpy
+import sys
+
+wheel = sys.argv[1]
+sys.path.insert(0, wheel)
+sys.argv = [
+    "pip",
+    "--isolated",
+    "install",
+    "--no-index",
+    "--no-deps",
+    "--no-cache-dir",
+    "--disable-pip-version-check",
+    "--force-reinstall",
+    wheel,
+]
+runpy.run_module("pip.__main__", run_name="__main__", alter_sys=True)
+PY
+  managed_runtime_pip_valid "${runtime_dir}" || \
+    fail "隔离 runtime 未能安装并验证 Pip ${RUNTIME_PIP_VERSION}；current 未切换。"
+}
+
+install_runtime_packages() {
+  local runtime_dir="$1"
+  runtime_pip_environment \
+    "${runtime_dir}/bin/python" -I -B -m pip --isolated install \
+    --disable-pip-version-check \
+    --no-input \
+    --no-cache-dir \
+    "${ANSIBLE_CORE_PIP_SPEC}"
+}
+
+release_entry_smoke() {
+  local entry="$1" expected_version="$2" smoke_home output
+  smoke_home="${TEMP_DIR}/release-entry-smoke"
+  mkdir -p "${smoke_home}/home" "${smoke_home}/cache" "${smoke_home}/config"
+  chmod 0700 \
+    "${smoke_home}" \
+    "${smoke_home}/home" \
+    "${smoke_home}/cache" \
+    "${smoke_home}/config"
+  output="$(/usr/bin/env -i \
+    "HOME=${smoke_home}/home" \
+    "XDG_CACHE_HOME=${smoke_home}/cache" \
+    "XDG_CONFIG_HOME=${smoke_home}/config" \
+    "TMPDIR=${smoke_home}" \
+    "PATH=${PATH}" \
+    "LANG=C" \
+    "LC_ALL=C" \
+    "PYTHONDONTWRITEBYTECODE=1" \
+    "PYTHONNOUSERSITE=1" \
+    "PYTHONSAFEPATH=1" \
+    "ANSIBLE_LOCAL_TEMP=${smoke_home}" \
+    "${entry}" --version 2>/dev/null)" || return 1
+  [[ "${output}" == "${expected_version}" ]]
 }
 
 ensure_managed_runtime() {
-  local runtime_dir
+  local runtime_dir runtime_parent
   check_controller_python
   validate_system_install_paths || fail "系统安装路径或已有 runtime 权限不安全。"
   runtime_dir="$(managed_runtime_dir)"
   if managed_runtime_valid; then
-    info "复用隔离的 ${ANSIBLE_CORE_PIP_SPEC} runtime"
+    if ! managed_runtime_pip_valid "${runtime_dir}"; then
+      prepare_runtime_pip_wheel
+      info "隔离 runtime 的 Pip 不是固定安全版本 ${RUNTIME_PIP_VERSION}，在原路径加固"
+      bootstrap_runtime_pip "${runtime_dir}" "${RUNTIME_PIP_WHEEL_PATH}" || \
+        fail "隔离 runtime 的 Pip 加固失败；current 未切换，已安装 core 未被删除。"
+      if [[ "${INSTALL_MODE}" == "system" ]]; then
+        # The installer runs with umask 077. Pip replacement files must remain
+        # root-only writable, but ordinary users still need to read and traverse
+        # the shared runtime used by system installations.
+        chmod -R a+rX "${runtime_dir}"
+        validate_system_install_paths || \
+          fail "Pip 加固后的系统 runtime 权限不安全；current 未切换，runtime 未被删除。"
+      fi
+      managed_runtime_valid "${runtime_dir}" || \
+        fail "Pip 加固后隔离 runtime 的 ansible-core 自检失败；current 未切换，runtime 未被删除。请人工检查后重试。"
+      managed_runtime_pip_valid "${runtime_dir}" || \
+        fail "Pip 加固后隔离 runtime 的 Pip 自检失败；current 未切换，runtime 未被删除。"
+    fi
+    info "复用隔离的 ${ANSIBLE_CORE_PIP_SPEC} runtime（Pip ${RUNTIME_PIP_VERSION}）"
     return 0
   fi
-  [[ ! -e "${runtime_dir}" && ! -L "${runtime_dir}" ]] || \
-    fail "隔离 runtime ${runtime_dir} 不完整或版本不符；请先人工检查，安装器不会覆盖。"
-  mkdir -p "$(dirname "${runtime_dir}")"
-  chmod 0755 "$(dirname "${runtime_dir}")"
-  "${CONTROLLER_PYTHON}" -I -m venv "${runtime_dir}" || fail "创建隔离 runtime 失败；请安装 python3-venv。"
-  "${runtime_dir}/bin/python" -I -m pip install "${ANSIBLE_CORE_PIP_SPEC}" || \
-    fail "隔离 runtime 安装 ${ANSIBLE_CORE_PIP_SPEC} 失败；current 未切换。"
+  if [[ -e "${runtime_dir}" || -L "${runtime_dir}" ]]; then
+    fail "隔离 runtime ${runtime_dir} 不完整或版本不符。安装器没有删除它；请确认没有其他安装进程后，人工检查或把该特定目录移到恢复位置，再重试。current 未切换。"
+  fi
+  runtime_parent="$(dirname "${runtime_dir}")"
+  mkdir -p "${runtime_parent}"
+  chmod 0755 "${runtime_parent}"
+  mkdir -m 0700 "${runtime_dir}" || \
+    fail "无法独占创建隔离 runtime ${runtime_dir}；current 未切换，安装器不会删除未知目录。"
+  RUNTIME_CREATED_DIR="${runtime_dir}"
+  {
+    printf 'pid=%s\n' "$$"
+    printf 'token=%s\n' "${INSTALL_LOCK_TOKEN}"
+  } >"${runtime_dir}/.install-runtime-owner"
+  chmod 0600 "${runtime_dir}/.install-runtime-owner"
+  "${CONTROLLER_PYTHON}" -I -B -m venv --without-pip "${runtime_dir}" || \
+    fail "创建隔离 runtime 失败；current 保持原版本。请安装 python3-venv 或按错误检查后重试。"
+  prepare_runtime_pip_wheel
+  bootstrap_runtime_pip "${runtime_dir}" "${RUNTIME_PIP_WHEEL_PATH}" || \
+    fail "在隔离 runtime 中引导 Pip ${RUNTIME_PIP_VERSION} 失败；current 未切换。"
+  install_runtime_packages "${runtime_dir}" || \
+    fail "隔离 runtime 安装 ${ANSIBLE_CORE_PIP_SPEC} 失败；current 未切换，可修复 pip/网络问题后重试。"
   printf '%s\n' "${ANSIBLE_CORE_VERSION}" >"${runtime_dir}/.ready"
   validate_system_install_paths || fail "新建 runtime 权限不安全；current 未切换。"
-  managed_runtime_valid || fail "隔离 runtime 自检失败；current 未切换。"
+  managed_runtime_valid "${runtime_dir}" || \
+    fail "隔离 runtime 自检失败；current 未切换，可检查上方输出后重试。"
+  managed_runtime_pip_valid "${runtime_dir}" || \
+    fail "隔离 runtime 安装 ansible-core 后 Pip 版本不再是 ${RUNTIME_PIP_VERSION}；current 未切换。"
   chmod -R a+rX "${runtime_dir}"
+  validate_system_install_paths || fail "发布后的 runtime 权限不安全；current 未切换。"
+  rm -f "${runtime_dir}/.install-runtime-owner"
+  RUNTIME_CREATED_DIR=""
   info "隔离 runtime 已就绪：${runtime_dir}"
 }
 
@@ -425,6 +752,67 @@ toolkit_base_dir() {
   else
     printf '%s\n' "${DEVOPS_TOOLKIT_INSTALL_BASE:-${HOME}/.local/share/devops-toolkit}"
   fi
+}
+
+ensure_install_root() {
+  local base_dir
+  base_dir="$(toolkit_base_dir)"
+  [[ "${base_dir}" == /* ]] || fail "安装根必须是绝对路径：${base_dir}"
+  if [[ "${base_dir}" == */../* || "${base_dir}" == */.. ]]; then
+    fail "安装根不能包含 '..'：${base_dir}"
+  fi
+  if [[ "${INSTALL_MODE}" == "system" ]]; then
+    validate_system_install_paths || \
+      fail "系统安装根或已有路径不是 root 持有、或可由普通用户写入。"
+  fi
+  if [[ -L "${base_dir}" ]]; then
+    fail "安装根不能是符号链接：${base_dir}"
+  fi
+  if [[ -e "${base_dir}" && ! -d "${base_dir}" ]]; then
+    fail "安装根不是目录：${base_dir}"
+  fi
+  mkdir -p "${base_dir}"
+  chmod 0755 "${base_dir}"
+  if [[ "${INSTALL_MODE}" == "system" ]]; then
+    validate_system_install_paths || \
+      fail "创建后的系统安装根不可信；安装未继续。"
+  fi
+}
+
+acquire_install_lock() {
+  local base_dir lock_dir owner_file
+  base_dir="$(toolkit_base_dir)"
+  ensure_install_root
+  lock_dir="${base_dir}/.install.lock"
+  owner_file="${lock_dir}/owner"
+  if [[ -L "${lock_dir}" ]]; then
+    fail "安装锁路径不能是符号链接：${lock_dir}"
+  fi
+  if ! mkdir -m 0700 "${lock_dir}" 2>/dev/null; then
+    local detail=""
+    if [[ -f "${owner_file}" && ! -L "${owner_file}" ]]; then
+      detail="$(cat "${owner_file}")"
+    fi
+    printf '错误：同一安装根已有安装或状态变更正在运行。\n' >&2
+    if [[ -n "${detail}" ]]; then
+      printf '锁信息：\n%s\n' "${detail}" >&2
+    fi
+    printf '%s\n' \
+      "安装器不会自动删除未知锁。请先用 ps -p <PID> 核实进程状态；" \
+      "确认已退出后，人工把 ${lock_dir} 移到单独的恢复目录，再重试。" \
+      "如果当前版本仍可用，无需清理当前 release/runtime。" >&2
+    exit 1
+  fi
+  INSTALL_LOCK_OWNED=true
+  INSTALL_LOCK_TOKEN="$$-${RANDOM:-0}-${SECONDS}"
+  {
+    printf 'pid=%s\n' "$$"
+    printf 'token=%s\n' "${INSTALL_LOCK_TOKEN}"
+    printf 'lifecycle_protocol=%s\n' "${LIFECYCLE_PROTOCOL}"
+    printf 'install_base=%s\n' "${base_dir}"
+    printf 'command=install.sh %s\n' "$*"
+  } >"${owner_file}"
+  chmod 0600 "${owner_file}"
 }
 
 verify_checksum() {
@@ -606,7 +994,7 @@ read_release_version() {
   [[ -f "${source_dir}/ansible/requirements.yml" ]] || fail "Release 缺少 Ansible requirements。"
   local release_version
   release_version="$(tr -d '[:space:]' <"${source_dir}/VERSION")"
-  [[ "${release_version}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([._-][A-Za-z0-9.-]+)?$ ]] || \
+  [[ "${release_version}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([._+-][A-Za-z0-9.-]+)?$ ]] || \
     fail "Release VERSION 格式无效。"
   if [[ -n "${REQUESTED_VERSION}" && "${release_version}" != "${REQUESTED_VERSION}" ]]; then
     fail "请求 ${REQUESTED_VERSION}，但 Release 内容为 ${release_version}。"
@@ -654,6 +1042,165 @@ raise SystemExit(0 if actual == expected else 1)
 PY
 }
 
+validate_install_receipt() {
+  local release_root="$1" release_version="$2" verified_sha="$3"
+  "${CONTROLLER_PYTHON}" -I - \
+    "${release_root}" "${release_version}" "${verified_sha}" <<'PY'
+import hashlib
+import json
+import os
+import re
+import stat
+import sys
+from pathlib import Path
+
+root = Path(sys.argv[1])
+version = sys.argv[2]
+archive_sha = sys.argv[3]
+receipt_path = root / ".install-receipt.json"
+entry = receipt_path.lstat()
+if stat.S_ISLNK(entry.st_mode) or not stat.S_ISREG(entry.st_mode):
+    raise SystemExit("install receipt is not a regular file")
+if entry.st_size > 32 * 1024 * 1024:
+    raise SystemExit("install receipt exceeds the 32 MiB limit")
+try:
+    receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
+except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+    raise SystemExit(f"invalid install receipt: {exc}")
+if receipt.get("schema") != 1:
+    raise SystemExit("unsupported install receipt schema")
+if receipt.get("version") != version or receipt.get("archive_sha256") != archive_sha:
+    raise SystemExit("install receipt identity mismatch")
+if receipt.get("install_mode") not in {"user", "system"}:
+    raise SystemExit("invalid install receipt mode")
+records = receipt.get("files")
+if not isinstance(records, list):
+    raise SystemExit("invalid install receipt file list")
+
+expected = {}
+for record in records:
+    if not isinstance(record, dict) or not isinstance(record.get("path"), str):
+        raise SystemExit("invalid install receipt record")
+    relative = record["path"]
+    if (
+        relative.startswith("/")
+        or ".." in Path(relative).parts
+        or relative == ".install-receipt.json"
+        or relative in expected
+    ):
+        raise SystemExit("unsafe install receipt path")
+    expected[relative] = record
+
+actual = {}
+for directory, directories, filenames in os.walk(root, followlinks=False):
+    directory_path = Path(directory)
+    for name in directories:
+        path = directory_path / name
+        if path.is_symlink():
+            raise SystemExit(f"release contains symlink: {path}")
+    if "__pycache__" in directories:
+        directories.remove("__pycache__")
+    for name in filenames:
+        path = directory_path / name
+        if path == receipt_path:
+            continue
+        info = path.lstat()
+        if not stat.S_ISREG(info.st_mode):
+            raise SystemExit(f"release contains unsupported file: {path}")
+        relative = path.relative_to(root).as_posix()
+        with path.open("rb") as handle:
+            digest = hashlib.file_digest(handle, "sha256").hexdigest()
+        actual[relative] = {
+            "sha256": digest,
+            "size": info.st_size,
+            "mode": stat.S_IMODE(info.st_mode),
+        }
+
+if set(actual) != set(expected):
+    missing = sorted(set(expected) - set(actual))
+    unknown = sorted(set(actual) - set(expected))
+    raise SystemExit(f"install receipt file set mismatch: missing={missing}, unknown={unknown}")
+for relative, record in expected.items():
+    metadata = actual[relative]
+    if (
+        record.get("sha256") != metadata["sha256"]
+        or record.get("size") != metadata["size"]
+        or record.get("mode") != metadata["mode"]
+    ):
+        raise SystemExit(f"install receipt file mismatch: {relative}")
+PY
+}
+
+write_install_receipt() {
+  local release_root="$1" release_version="$2" verified_sha="$3"
+  "${CONTROLLER_PYTHON}" -I - \
+    "${release_root}" "${release_version}" "${verified_sha}" "${INSTALL_MODE}" \
+    "${ANSIBLE_CORE_VERSION}" <<'PY'
+import hashlib
+import json
+import os
+import stat
+import sys
+from pathlib import Path
+
+root = Path(sys.argv[1])
+version, archive_sha, install_mode, ansible_core = sys.argv[2:]
+receipt_path = root / ".install-receipt.json"
+if receipt_path.exists() or receipt_path.is_symlink():
+    raise SystemExit("refusing to overwrite an existing install receipt")
+records = []
+for directory, directories, filenames in os.walk(root, followlinks=False):
+    directory_path = Path(directory)
+    for name in directories:
+        path = directory_path / name
+        if path.is_symlink():
+            raise SystemExit(f"release contains symlink: {path}")
+    if "__pycache__" in directories:
+        directories.remove("__pycache__")
+    for name in sorted(filenames):
+        path = directory_path / name
+        info = path.lstat()
+        if not stat.S_ISREG(info.st_mode):
+            raise SystemExit(f"release contains unsupported file: {path}")
+        relative = path.relative_to(root).as_posix()
+        if relative == ".install-receipt.json":
+            continue
+        with path.open("rb") as handle:
+            digest = hashlib.file_digest(handle, "sha256").hexdigest()
+        records.append(
+            {
+                "path": relative,
+                "sha256": digest,
+                "size": info.st_size,
+                "mode": stat.S_IMODE(info.st_mode),
+            }
+        )
+receipt = {
+    "schema": 1,
+    "version": version,
+    "install_mode": install_mode,
+    "archive_sha256": archive_sha,
+    "ansible_core": ansible_core,
+    "verification_scope": (
+        "installed regular-file SHA-256 manifest; source authenticity is "
+        "established only by the installer's Sigstore verification"
+    ),
+    "files": sorted(records, key=lambda item: item["path"]),
+}
+temporary = receipt_path.with_name(f".{receipt_path.name}.{os.getpid()}.tmp")
+with temporary.open("x", encoding="utf-8") as handle:
+    json.dump(receipt, handle, ensure_ascii=False, indent=2, sort_keys=True)
+    handle.write("\n")
+temporary.chmod(0o600)
+os.replace(temporary, receipt_path)
+PY
+  if [[ "${INSTALL_MODE}" == "system" ]]; then
+    chmod 0644 "${release_root}/.install-receipt.json"
+  else
+    chmod 0600 "${release_root}/.install-receipt.json"
+  fi
+}
+
 allows_legacy_galaxy_fallback() {
   # Only these already-published, signed Releases predate bundled collections.
   # A future tag without a bundle must fail closed, even if its VERSION is valid.
@@ -677,12 +1224,7 @@ for path in (root, *root.rglob("*")):
     if entry.st_uid != 0 or entry.st_gid != 0:
         raise SystemExit(f"non-root owner: {path}")
     if stat.S_ISLNK(entry.st_mode):
-        try:
-            target = path.resolve(strict=True)
-            target.relative_to(root)
-        except (OSError, RuntimeError, ValueError):
-            raise SystemExit(f"unsafe symlink: {path}") from None
-        continue
+        raise SystemExit(f"release symlink is not allowed: {path}")
     if entry.st_mode & 0o022 or not (stat.S_ISDIR(entry.st_mode) or stat.S_ISREG(entry.st_mode)):
         raise SystemExit(f"unsafe mode or file type: {path}")
 PY
@@ -692,6 +1234,10 @@ install_release() {
   local release_version="$1" verified_sha source_dir base_dir bin_dir
   source_dir="${TEMP_DIR}/extracted/devops-toolkit"
   verified_sha="$(cat "${TEMP_DIR}/verified.sha256")"
+  if [[ -e "${source_dir}/.install-receipt.json" || \
+        -L "${source_dir}/.install-receipt.json" ]]; then
+    fail "Release 归档不得夹带 .install-receipt.json；安装完整性清单必须由安装器现场生成。"
+  fi
   if [[ "${INSTALL_MODE}" == "system" ]]; then
     base_dir="$(toolkit_base_dir)"
     bin_dir="${DEVOPS_TOOLKIT_BIN_DIR:-/usr/local/bin}"
@@ -700,10 +1246,9 @@ install_release() {
     bin_dir="${DEVOPS_TOOLKIT_BIN_DIR:-${HOME}/.local/bin}"
   fi
 
-  local releases_dir target_dir staging_dir current_link launcher_link
+  local releases_dir target_dir current_link launcher_link
   releases_dir="${base_dir}/releases"
   target_dir="${releases_dir}/${release_version}"
-  staging_dir="${releases_dir}/.install-${release_version}-$$"
   current_link="${base_dir}/current"
   launcher_link="${bin_dir}/devops-toolkit"
   if [[ "${INSTALL_MODE}" == "system" ]]; then
@@ -723,42 +1268,74 @@ install_release() {
     mkdir -p "${bin_dir}"
     chmod 0755 "${bin_dir}"
   fi
+  validate_system_bin_dir "${bin_dir}" || \
+    fail "系统 launcher 目录不是 root 持有或不可由普通用户写入：${bin_dir}"
 
   if [[ -e "${current_link}" && ! -L "${current_link}" ]]; then
     fail "${current_link} 已存在且不是符号链接，拒绝覆盖。"
   fi
+  if [[ -L "${current_link}" ]]; then
+    local current_target
+    current_target="$(readlink "${current_link}")"
+    [[ "${current_target}" =~ ^releases/v[0-9]+\.[0-9]+\.[0-9]+([._+-][A-Za-z0-9.-]+)?$ ]] || \
+      fail "current 指向不受支持的路径，拒绝覆盖：${current_target}"
+  fi
   if [[ -e "${launcher_link}" && ! -L "${launcher_link}" ]]; then
     fail "${launcher_link} 已存在且不是符号链接，拒绝覆盖。"
   fi
+  if [[ -L "${launcher_link}" && \
+        "$(readlink "${launcher_link}")" != "${current_link}/bin/devops-toolkit" ]]; then
+    fail "launcher 没有指向 current 入口，拒绝替换：${launcher_link}"
+  fi
 
-  local collection_root
+  local collection_root new_release=false
   if [[ -e "${target_dir}" || -L "${target_dir}" ]]; then
     [[ ! -L "${target_dir}" && -d "${target_dir}" ]] || \
       fail "版本目录不能是符号链接或非目录：${target_dir}。"
-    [[ -f "${target_dir}/.release-sha256" ]] || \
+    if [[ "${INSTALL_MODE}" == "system" ]]; then
+      # Establish the whole existing release boundary before reading metadata
+      # from it. A valid-looking checksum marker cannot bless an unsafe tree.
+      system_release_tree_valid "${target_dir}" || \
+        fail "已有系统版本存在不安全所有权、权限、类型或符号链接，拒绝复用；请先从可信 Release 重建该版本。"
+    fi
+    [[ -f "${target_dir}/.release-sha256" && \
+       ! -L "${target_dir}/.release-sha256" ]] || \
       fail "版本目录 ${target_dir} 已存在但缺少校验记录，拒绝覆盖。"
     [[ "$(cat "${target_dir}/.release-sha256")" == "${verified_sha}" ]] || \
       fail "版本 ${release_version} 的 Release 内容已变化，拒绝覆盖不可变版本。"
+    if [[ -e "${target_dir}/.install-receipt.json" || \
+          -L "${target_dir}/.install-receipt.json" ]]; then
+      validate_install_receipt "${target_dir}" "${release_version}" "${verified_sha}" || \
+        fail "版本 ${release_version} 的安装完整性清单校验失败；安装器不会覆盖该 release。"
+    fi
+    if [[ ! -f "${target_dir}/.collections-ready" || \
+          -L "${target_dir}/.collections-ready" ]]; then
+      fail "已有版本 ${release_version} 的 .collections-ready 缺失、不是普通文件或为符号链接；安装器不会修改旧 release，current 未切换。"
+    fi
+    if [[ "$(cat "${target_dir}/.collections-ready")" != "${verified_sha}" ]]; then
+      fail "已有版本 ${release_version} 的 .collections-ready 与本次已验 archive SHA 不一致；安装器不会修改旧 release，current 未切换。"
+    fi
     info "版本 ${release_version} 已安装，复用现有文件"
     collection_root="${target_dir}"
   else
-    rm -rf "${staging_dir}"
-    mkdir -m 0755 "${staging_dir}"
-    cp -a "${source_dir}/." "${staging_dir}/"
+    RELEASE_STAGING_DIR="$(mktemp -d "${releases_dir}/.install-${release_version}.XXXXXX")"
+    RELEASE_STAGING_MARKER="${RELEASE_STAGING_DIR}.owner"
+    {
+      printf 'pid=%s\n' "$$"
+      printf 'token=%s\n' "${INSTALL_LOCK_TOKEN}"
+      printf 'stage=%s\n' "${RELEASE_STAGING_DIR}"
+    } >"${RELEASE_STAGING_MARKER}"
+    chmod 0600 "${RELEASE_STAGING_MARKER}"
+    chmod 0700 "${RELEASE_STAGING_DIR}"
+    cp -a "${source_dir}/." "${RELEASE_STAGING_DIR}/"
     if [[ "${INSTALL_MODE}" == "system" ]]; then
-      chown -R 0:0 "${staging_dir}"
+      chown -R 0:0 "${RELEASE_STAGING_DIR}"
     fi
-    chmod 0755 "${staging_dir}"
-    printf '%s\n' "${verified_sha}" >"${staging_dir}/.release-sha256"
-    chmod 0755 "${staging_dir}/bin/devops-toolkit"
-    collection_root="${staging_dir}"
-  fi
-
-  if [[ "${INSTALL_MODE}" == "system" ]]; then
-    if [[ "${collection_root}" != "${staging_dir}" ]] && \
-      ! system_release_tree_valid "${collection_root}"; then
-      fail "已有系统版本存在不安全所有权、权限或逃逸链接，拒绝复用；请先从可信 Release 重建该版本。"
-    fi
+    chmod 0755 "${RELEASE_STAGING_DIR}"
+    printf '%s\n' "${verified_sha}" >"${RELEASE_STAGING_DIR}/.release-sha256"
+    chmod 0755 "${RELEASE_STAGING_DIR}/bin/devops-toolkit"
+    collection_root="${RELEASE_STAGING_DIR}"
+    new_release=true
   fi
 
   local bundle_marker="${collection_root}/collections/.bundled-collections"
@@ -766,11 +1343,9 @@ install_release() {
     if ! bundled_collections_valid \
       "${collection_root}/collections" \
       "${collection_root}/ansible/collections.lock.json"; then
-      [[ "${collection_root}" != "${staging_dir}" ]] || rm -rf "${staging_dir}"
       fail "Release 内置 Ansible collections 不完整，current 未切换。"
     fi
   elif ! allows_legacy_galaxy_fallback "${release_version}"; then
-    [[ "${collection_root}" != "${staging_dir}" ]] || rm -rf "${staging_dir}"
     fail "版本 ${release_version} 缺少内置 Ansible collections 标记，拒绝回退到 Galaxy。"
   fi
 
@@ -787,23 +1362,45 @@ install_release() {
       "$(managed_ansible_command ansible-galaxy)" collection install \
         --requirements-file "${collection_root}/ansible/requirements.yml" \
         --collections-path "${collection_root}/collections"; then
-      [[ "${collection_root}" != "${staging_dir}" ]] || rm -rf "${staging_dir}"
       fail "Ansible collections 安装失败，current 未切换。"
     fi
     printf '%s\n' "${verified_sha}" >"${collection_root}/.collections-ready"
   fi
 
-  find "${collection_root}" -type d -exec chmod a+rx,go-w {} +
-  find "${collection_root}" -type f -exec chmod a+r,go-w {} +
-  chmod 0600 "${collection_root}/.release-sha256" "${collection_root}/.collections-ready"
+  if [[ "${new_release}" == true ]]; then
+    find "${collection_root}" -type d -exec chmod a+rx,go-w {} +
+    find "${collection_root}" -type f -exec chmod a+r,go-w {} +
+    if [[ "${INSTALL_MODE}" == "system" ]]; then
+      chmod 0644 \
+        "${collection_root}/.release-sha256" \
+        "${collection_root}/.collections-ready"
+    else
+      chmod 0600 \
+        "${collection_root}/.release-sha256" \
+        "${collection_root}/.collections-ready"
+    fi
+    if [[ -f "${bundle_marker}" && \
+          ! -e "${collection_root}/.install-receipt.json" && \
+          ! -L "${collection_root}/.install-receipt.json" ]]; then
+      write_install_receipt "${collection_root}" "${release_version}" "${verified_sha}" || \
+        fail "生成安装完整性清单失败；current 未切换。"
+    fi
+  fi
 
   if [[ "${INSTALL_MODE}" == "system" ]]; then
     system_release_tree_valid "${collection_root}" || \
       fail "系统版本权限验证失败，current 未切换。"
   fi
+  release_entry_smoke "${collection_root}/bin/devops-toolkit" "${release_version}" || \
+    fail "Release 的 CLI 入口自检失败，current 未切换；可修复 Release 或本地 Python 环境后重试。"
 
-  if [[ "${collection_root}" == "${staging_dir}" ]]; then
-    mv "${staging_dir}" "${target_dir}"
+  if [[ "${collection_root}" == "${RELEASE_STAGING_DIR}" ]]; then
+    [[ ! -e "${target_dir}" && ! -L "${target_dir}" ]] || \
+      fail "目标版本目录在安装期间出现；拒绝覆盖，current 未切换。"
+    mv "${RELEASE_STAGING_DIR}" "${target_dir}"
+    RELEASE_STAGING_DIR=""
+    rm -f "${RELEASE_STAGING_MARKER}"
+    RELEASE_STAGING_MARKER=""
   fi
 
   local current_tmp launcher_tmp
@@ -812,18 +1409,29 @@ install_release() {
   # macOS applies umask to symlink modes. Keep private download files under the
   # process-wide 077 umask, but make public launcher links traversable by the
   # non-root user that invokes an installation performed through sudo.
-  (umask 022; ln -s "releases/${release_version}" "${current_tmp}")
-  (umask 022; ln -s "${current_link}/bin/devops-toolkit" "${launcher_tmp}")
-  "${CONTROLLER_PYTHON}" -I - "${current_tmp}" "${current_link}" "${launcher_tmp}" "${launcher_link}" <<'PY'
+  if [[ ! -e "${launcher_link}" && ! -L "${launcher_link}" ]]; then
+    (umask 022; ln -s "${current_link}/bin/devops-toolkit" "${launcher_tmp}")
+    "${CONTROLLER_PYTHON}" -I - "${launcher_tmp}" "${launcher_link}" <<'PY'
 import os
 import sys
 
-current_tmp, current_link, launcher_tmp, launcher_link = sys.argv[1:]
-os.replace(current_tmp, current_link)
+launcher_tmp, launcher_link = sys.argv[1:]
 os.replace(launcher_tmp, launcher_link)
 PY
+  fi
+  if [[ ! -L "${current_link}" || \
+        "$(readlink "${current_link}")" != "releases/${release_version}" ]]; then
+    (umask 022; ln -s "releases/${release_version}" "${current_tmp}")
+    "${CONTROLLER_PYTHON}" -I - "${current_tmp}" "${current_link}" <<'PY'
+import os
+import sys
 
-  printf '%s\n' "${launcher_link}"
+current_tmp, current_link = sys.argv[1:]
+os.replace(current_tmp, current_link)
+PY
+  fi
+
+  INSTALLED_LAUNCHER="${launcher_link}"
 }
 
 main() {
@@ -831,18 +1439,23 @@ main() {
   check_controller_platform || return 1
   check_controller_python
   validate_system_install_paths || fail "系统安装路径或已有 runtime 权限不安全。"
+  trap cleanup EXIT
+  trap 'on_signal 129' HUP
+  trap 'on_signal 130' INT
+  trap 'on_signal 143' TERM
+  trap 'on_signal 131' QUIT
+  acquire_install_lock "$@"
   ensure_dependencies
   umask 077
   TEMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/devops-toolkit-install.XXXXXX")"
   chmod 0700 "${TEMP_DIR}"
-  trap cleanup EXIT INT TERM
 
   local base_url release_version launcher
   base_url="$(download_base_url)"
   download_assets "${base_url}"
   verify_checksum
   release_version="$(read_archive_version)"
-  [[ "${release_version}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([._-][A-Za-z0-9.-]+)?$ ]] || \
+  [[ "${release_version}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([._+-][A-Za-z0-9.-]+)?$ ]] || \
     fail "Release VERSION 格式无效。"
   if [[ -n "${REQUESTED_VERSION}" && "${release_version}" != "${REQUESTED_VERSION}" ]]; then
     fail "请求 ${REQUESTED_VERSION}，但 Release 内容为 ${release_version}。"
@@ -850,15 +1463,18 @@ main() {
   verify_sigstore_signature "${release_version}"
   extract_archive_safely
   [[ "$(read_release_version)" == "${release_version}" ]] || \
-    fail "Release 归档中的 VERSION 不一致。"
+    fail "Release 归档中的 VERSION 不一致；current 未切换，可修复输入或重新下载后重试。"
   ensure_managed_runtime
-  launcher="$(install_release "${release_version}" | tail -n 1)"
+  install_release "${release_version}"
+  launcher="${INSTALLED_LAUNCHER}"
 
   info "DevOpsToolkit ${release_version} 已安装：${launcher}"
   if [[ "${INSTALL_MODE}" == "user" && ":${PATH}:" != *":$(dirname "${launcher}"):"* ]]; then
     printf '提示：请将 %s 加入 PATH。\n' "$(dirname "${launcher}")"
   fi
   if [[ "${RUN_AFTER_INSTALL}" == true && -t 0 && -t 1 ]]; then
+    cleanup
+    trap - EXIT HUP INT TERM QUIT
     exec "${launcher}"
   fi
   if [[ "${RUN_AFTER_INSTALL}" == true ]]; then
