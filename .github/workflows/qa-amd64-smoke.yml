@@ -81,31 +81,84 @@ jobs:
           sudo -n snap connections multipass > "$TMPDIR/snap-connections.txt"
           awk '$1 == "kvm" && $2 == "multipass:kvm" && $3 != "-" {ok=1} END {exit !ok}' "$TMPDIR/snap-connections.txt"
           echo kvm_snap_connection=connected >> "$EVIDENCE/host.txt"
-          echo /snap/bin >> "$GITHUB_PATH"
+          # Scope elevation to the Multipass CLI, never to the smoke runner.
+          # exec and sudo -n preserve stdout, stderr, stdin and exit status.
+          mkdir -p "$TMPDIR/client-bin"
+          cat > "$TMPDIR/client-bin/multipass" <<'SH'
+          #!/bin/bash
+          exec /usr/bin/sudo -n -- /snap/bin/multipass "$@"
+          SH
+          chmod 0700 "$TMPDIR/client-bin/multipass"
+          echo "$TMPDIR/client-bin" >> "$GITHUB_PATH"
 
-      - name: Require working unprivileged Multipass client and QEMU backend
+      - name: Require working Multipass client via scoped sudo and QEMU backend
         run: |
           echo stage=multipass-preflight > "$EVIDENCE/stage.txt"
+          [[ "$(command -v multipass)" == "$TMPDIR/client-bin/multipass" ]]
+          echo multipass_client=scoped-sudo-n >> "$EVIDENCE/host.txt"
           ready=false
           for _ in {1..12}; do
             if timeout 15 multipass list --format json > "$TMPDIR/instances.json" 2>"$TMPDIR/socket-error.log"; then
               ready=true
               break
+            else
+              status=$?
+              printf 'list_exit=%s\n' "$status" > "$TMPDIR/list-status.txt"
             fi
             sleep 5
           done
           [[ "$ready" == true ]]
-          echo multipass_socket=usable-without-sudo >> "$EVIDENCE/host.txt"
-          # No sudo wrapper, socket chmod, group ACL modification or fallback to containers.
-          [[ "$(timeout 20 multipass get local.driver)" == qemu ]]
+          echo multipass_socket=usable-via-scoped-sudo >> "$EVIDENCE/host.txt"
+          # Do not change socket permissions, ACLs, groups or use containers.
+          driver="$(timeout 20 multipass get local.driver 2>"$TMPDIR/driver-error.log")"
+          [[ "$driver" == qemu ]]
           echo multipass_driver=qemu >> "$EVIDENCE/host.txt"
           python3 -c 'import json,sys; assert json.load(open(sys.argv[1]))["list"] == []' "$TMPDIR/instances.json"
-          # Recheck the actual snap data volume after installation.
-          free_kib="$(df -Pk /var/snap/multipass/common | awk 'END {print $4}')"
+          # Measure the actual snap data volume, not the controller cache volume.
+          free_kib="$(sudo -n df -Pk /var/snap/multipass/common | awk 'END {print $4}')"
           printf 'vm_storage_free_kib=%s\n' "$free_kib" >> "$EVIDENCE/host.txt"
           [[ "$free_kib" =~ ^[0-9]+$ && "$free_kib" -ge 12582912 ]]
           timeout 30 multipass version > "$TMPDIR/multipass-version.txt" 2>&1
           awk '/^multipass(d)?[[:space:]]+[0-9]+\.[0-9]+/ && NF == 2 {print $1 "=" $2}' "$TMPDIR/multipass-version.txt" >> "$EVIDENCE/host.txt"
+
+      - name: Capture bounded daemon diagnostics
+        if: always()
+        run: |
+          if [[ ! -d "$TMPDIR" || ! -d "$EVIDENCE" ]]; then exit 0; fi
+          timeout 20 sudo -n snap services multipass > "$TMPDIR/snap-services.txt" 2>&1 || true
+          python3 - <<'PYDIAG'
+          import os, pathlib, re
+          p = pathlib.Path(os.environ["TMPDIR"])
+          out = pathlib.Path(os.environ["EVIDENCE"])
+          result = []
+          services = p / "snap-services.txt"
+          if services.exists():
+              for line in services.read_text(errors="replace").splitlines():
+                  match = re.fullmatch(r"(multipass\.[a-z0-9-]+)\s+(enabled|disabled|static)\s+(active|inactive|failed|unknown)\s+(-|[a-z-]+)", line.strip())
+                  if match:
+                      result.append("snap_service=" + ",".join(match.groups()[:3]))
+          for name in ("socket-error.log", "driver-error.log"):
+              path = p / name
+              if not path.exists():
+                  continue
+              msg = path.read_text(errors="replace").lower()
+              # Emit fixed labels only, never raw socket paths, addresses or credentials.
+              categories = {
+                  "permission-denied": ("permission denied", "access denied"),
+                  "connection-refused": ("connection refused", "failed to connect", "cannot connect", "could not connect"),
+                  "socket-unavailable": ("no such file or directory", "socket not found"),
+                  "daemon-unavailable": ("daemon is not running", "daemon unavailable", "unavailable"),
+                  "authentication": ("authentication", "not authenticated", "authenticate"),
+                  "sudo-denied": ("a password is required", "not allowed to execute", "sudo:"),
+                  "timeout": ("timed out", "deadline exceeded", "timeout"),
+              }
+              matched = [k for k, terms in categories.items() if any(term in msg for term in terms)]
+              result.append(f"{name}=" + (",".join(matched) if matched else "empty" if not msg.strip() else "other-redacted"))
+          status = p / "list-status.txt"
+          if status.exists() and re.fullmatch(r"list_exit=[0-9]+\n?", status.read_text()):
+              result.append("last_failed_" + status.read_text().strip())
+          (out / "daemon-diagnostics.txt").write_text("\n".join(result) + "\n")
+          PYDIAG
 
       - name: Prepare pinned controller runtime and locked collections
         run: |
@@ -124,6 +177,7 @@ jobs:
           echo stage=smoke > "$EVIDENCE/stage.txt"
           [[ "$(git rev-parse HEAD)" == "$RELEASE_SHA" ]]
           [[ -z "$(git status --porcelain)" ]]
+          [[ "$(command -v multipass)" == "$TMPDIR/client-bin/multipass" ]]
           unset MULTIPASS_TEST_PROXY MULTIPASS_TEST_HOSTS DEVOPS_TOOLKIT_UV_RELEASE_BASE_URL
           # Leave raw output and generated keys in private runner temp, never upload.
           set +e
@@ -208,6 +262,7 @@ jobs:
         if: always()
         run: |
           if [[ -f "$EVIDENCE/smoke.report" ]]; then
+            [[ "$(command -v multipass)" == "$TMPDIR/client-bin/multipass" ]]
             # No general purge; use only validated names from the original report.
             names="$(sed -n 's/^instances=//p' "$EVIDENCE/smoke.report")"
             if [[ "$names" =~ ^devops-toolkit-2204-test-[0-9]{14}-[0-9]+,devops-toolkit-2404-test-[0-9]{14}-[0-9]+$ ]]; then
@@ -238,6 +293,7 @@ jobs:
             ${{ runner.temp }}/amd64-evidence/scope.txt
             ${{ runner.temp }}/amd64-evidence/stage.txt
             ${{ runner.temp }}/amd64-evidence/host.txt
+            ${{ runner.temp }}/amd64-evidence/daemon-diagnostics.txt
             ${{ runner.temp }}/amd64-evidence/smoke-exit.txt
             ${{ runner.temp }}/amd64-evidence/smoke.report
             ${{ runner.temp }}/amd64-evidence/repeat-recaps.json
