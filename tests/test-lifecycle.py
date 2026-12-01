@@ -483,6 +483,69 @@ PY
         self.assertTrue(v2.is_dir())
         self.assertIn("当前验证范围：scope-v0.2.0。", printed)
 
+    def test_explicit_update_rejects_concurrent_current_without_restoring(self) -> None:
+        requested = "v0.2.0"
+        concurrent = "v0.3.0"
+        installer = """#!/bin/bash
+LIFECYCLE_PROTOCOL="1"
+acquire_install_lock() { :; }
+: 'install_release "${release_version}"'
+"""
+        make_release(self.base, VERSION, installer=installer)
+        make_release(self.base, requested)
+        make_release(self.base, concurrent)
+        link_current(self.base, VERSION, self.bin_dir)
+        globals_dict = LIFECYCLE["command_update"].__globals__
+        original_run = globals_dict["subprocess"].run
+        original_verify = globals_dict["verify_release"]
+
+        for timing in ("before_verify", "during_verify", "during_failed_verify"):
+            with self.subTest(timing=timing):
+                LIFECYCLE["atomic_switch_current"](self.base, VERSION)
+
+                def install_then_concurrent_switch(*args: Any, **kwargs: Any) -> Any:
+                    if str(self.base / "releases" / VERSION / "install.sh") not in args[0]:
+                        return original_run(*args, **kwargs)
+                    LIFECYCLE["atomic_switch_current"](self.base, requested)
+                    if timing == "before_verify":
+                        LIFECYCLE["atomic_switch_current"](self.base, concurrent)
+                    return mock.Mock(returncode=0)
+
+                def verify_then_concurrent_switch(
+                    base: Path, version: str, **kwargs: Any
+                ) -> dict[str, Any]:
+                    result = original_verify(base, version, **kwargs)
+                    if version == requested:
+                        LIFECYCLE["atomic_switch_current"](self.base, concurrent)
+                        if timing == "during_failed_verify":
+                            raise LifecycleError("simulated post-update verification failure")
+                    return result
+
+                verify = mock.Mock(side_effect=verify_then_concurrent_switch)
+                with (
+                    mock.patch.object(
+                        globals_dict["subprocess"], "run",
+                        side_effect=install_then_concurrent_switch,
+                    ),
+                    mock.patch.dict(globals_dict, {"verify_release": verify}),
+                    mock.patch("builtins.print") as printed,
+                ):
+                    expected = (
+                        "另一个进程改变" if timing == "during_failed_verify"
+                        else f"{requested}.*{concurrent}"
+                    )
+                    with self.assertRaisesRegex(LifecycleError, expected):
+                        LIFECYCLE["command_update"](
+                            namespace(self.base, self.bin_dir, version=requested)
+                        )
+                    if timing == "before_verify":
+                        verify.assert_called_once_with(self.base, VERSION)
+                    self.assertFalse(
+                        any("更新完成" in str(call) for call in printed.call_args_list)
+                    )
+                self.assertEqual(os.readlink(self.base / "current"), f"releases/{concurrent}")
+                self.assertFalse((self.base / ".install.lock").exists())
+
     def test_update_rejects_historical_installer_without_lock_protocol(self) -> None:
         installer = "#!/bin/sh\nexit 0\n"
         release = make_release(self.base, VERSION, installer=installer)
@@ -536,7 +599,7 @@ PY
         try:
             with self.assertRaisesRegex(LifecycleError, "已原子恢复"):
                 LIFECYCLE["command_update"](
-                    namespace(self.base, self.bin_dir, version=None)
+                    namespace(self.base, self.bin_dir, version=new_version)
                 )
         finally:
             globals_dict["verify_release"] = original

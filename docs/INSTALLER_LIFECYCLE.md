@@ -10,14 +10,15 @@ SHA256 和 Sigstore/Cosign 身份验证的签名资产；`main/install.sh` 本�
 
 ## 命令
 
-安装后的统一入口是 `devops-toolkit`：
+安装后的统一入口是 `devops-toolkit`。以下固定版本仅为命令参数示例，
+先确认目标为已发布的签名 Release；rollback 目标还必须已安装：
 
 ```bash
 devops-toolkit versions
 devops-toolkit verify
 devops-toolkit verify v0.1.12
 devops-toolkit update
-devops-toolkit update v0.1.13
+devops-toolkit update "${VERSION:?请先设置目标签名版本}"
 devops-toolkit rollback v0.1.12
 ```
 
@@ -125,11 +126,14 @@ Release 下载、SHA256、Sigstore 身份、内置 collections、runtime 和入�
 release。
 
 只有明确包含同安装根锁协议的本地 installer 才能被 lifecycle `update` 调用。旧 installer
-没有该协议时会安全拒绝。正确迁移方式是：先独立取得并验证新版可信 installer，从官方签名
+没有该协议时会安全拒绝。从 `v0.1.12` 首次迁移也不能直接依赖旧 installer 或 lifecycle 命令。
+正确迁移方式是：先独立取得并验证新版可信 installer，从官方签名
 Release 安装到明确支持 lifecycle 命令的新版本；如果 `current` 已回滚到旧版，再用该可信
 新版 installer 前滚。重新安装同一个旧版不会让它获得新锁协议。
 
-更新完成后会再次验证新 `current`。如果验证失败且 `current` 仍指向本次新版本，命令会尝试
+installer 成功退出后，显式指定版本时必须确认 `current` 与请求版本一致；若不一致，
+报告失败且不覆盖实际状态。随后再次验证新 `current`，并检查自检期间是否发生版本变更。
+如果验证失败且 `current` 仍指向本次新版本，命令会尝试
 恢复旧版本并再次验证；若竞争进程已经改变 `current`，命令不会覆盖其结果。
 
 ## rollback
@@ -139,6 +143,7 @@ Release 安装到明确支持 lifecycle 命令的新版本；如果 `current` �
 随后在同一安装根锁内重新读取 `current`，原子切换，再对新 `current` 做一次验证。失败时会
 保留或恢复旧 `current`。
 
+新版应优先使用上述受安装根锁保护的命令，而不是手工替换链接。
 回滚不删除新版本、新 runtime 或用户数据，也不降低权限检查。包含 lifecycle 的新版本可以
 通过 `rollback` 切回不含该命令的旧签名 Release；切换成功后，旧 Release 没有的命令会暂时
 不可用。要继续前滚，请使用独立验证过的可信新版 installer 从官方签名 Release 安装。
@@ -168,7 +173,8 @@ sha256:f3b60b20ffaadd4415ed7957212a38ac63fa4c5fa375bd0f4a797777940fad13
 失败时 `current` 不变，安装器也不会删除已有 runtime。system runtime 升级 pip 后按原有
 共享只读约定恢复 `a+rX`，并重新检查 group/other 不可写。
 
-`v0.1.12` 已签名资产仍包含其历史 pip 版本；本候选安装器的 pin 不会追溯修改已发布资产，
+`v0.1.12` 的 Linux ARM64 CPython 3.12 安装样本曾观测到 pip `24.0`，
+这不是签名资产中固定的 pip pin；本候选安装器的 pin 不会追溯修改已发布资产，
 也不能把一个旧签名版本描述成“已通过更新修复”。
 
 ## 自动清理边界

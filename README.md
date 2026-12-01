@@ -38,14 +38,18 @@ Release 构建会依据 `ansible/collections.lock.json` 校验原始 tarball SHA
 仓库或 Homebrew formula 等滚动输入，不能把它理解为整机 bit-for-bit 可复现；完整边界见
 [发布供应链安全](docs/SUPPLY_CHAIN_SECURITY.md)。
 
-可安装的固定版本示例：
+如需固定版本，先在 [GitHub Releases](https://github.com/sunpcm/DevOpsToolkit/releases) 确认目标为已发布的签名版本，
+再将下面的变量设为该版本：
 
 ```bash
-/bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/sunpcm/DevOpsToolkit/main/install.sh)" -- --version v0.1.12
+/bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/sunpcm/DevOpsToolkit/main/install.sh)" -- --version "${VERSION:?请先设置目标签名版本}"
 ```
 
-截至 2026-11-26，最新正式 Release 是 `v0.1.12`，来源提交为
-`9ef2afacadc60057d00df0be37ceb1cc72f530cb`；远端 `main` 也指向该提交。
+历史验收记录：2026-11-26 的正式 Release `v0.1.12` 来源提交为
+`9ef2afacadc60057d00df0be37ceb1cc72f530cb`；当时远端 `main` 也指向该提交。
+从该旧版首次迁移到支持 lifecycle 的版本，应独立验证可信新版 installer，
+用它安装已签名发布的目标新版本；迁移完成后优先使用 `devops-toolkit update`
+和受安装根锁保护的 `devops-toolkit rollback VERSION`。
 `v0.1.11` 是保留不可变的历史签名版本：普通用户安装通过，但 Linux `--system`
 在切换 `current` 前因误判可信 venv 链接而安全中止。`v0.1.12` 修复该问题后重新发布，
 `v0.1.11` 的标签和资产没有被覆盖。
@@ -63,8 +67,8 @@ Go `1.27.3`。2026-11-11 的依赖审计在脚本声明的 17 个目标中完成
 
 2026-11-26 又对已安装 `v0.1.12` 的一个 Linux ARM64 CPython 3.12 runtime 执行物料审计：
 26 个目标中 2 个受影响、0 个未完成。受影响项是 Go 标准库 `1.27.3` 和 runtime pip
-`24.0`；初次报告的错误标签展示已在复核时纠正，不改变该计数和坐标结论。因此这些是
-`v0.1.12` 已发布资产的真实安全边界，不能由后来更新的源码自动消除，也不能把
+`24.0`；初次报告的错误标签展示已在复核时纠正，不改变该计数和坐标结论。其中 pip 版本是该
+安装样本的观测值，而非签名资产中的固定 pin。因此这些是该 `v0.1.12` 安装样本的真实安全边界，不能由后来更新的源码自动消除，也不能把
 `v0.1.12` 写成全面无漏洞的生产安全基线。
 
 官方修复版本已核对为 Go `1.27.4` 和 pip `26.3`。当前未发布候选源码已把默认 Go

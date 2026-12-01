@@ -6,8 +6,8 @@
 以及安全 `update`、`rollback VERSION`。旧 system 元数据权限、完整检查范围、锁恢复和
 runtime pip 升级边界见 [安装器生命周期、验证与恢复](INSTALLER_LIFECYCLE.md)。
 
-截至 2026-11-26，最新正式 Release 是 `v0.1.12`，来源提交为
-`9ef2afacadc60057d00df0be37ceb1cc72f530cb`；远端 `main` 也指向该提交。
+历史验收记录：2026-11-26 的正式 Release `v0.1.12` 来源提交为
+`9ef2afacadc60057d00df0be37ceb1cc72f530cb`；当时远端 `main` 也指向该提交。
 安装 `v0.1.12` 得到的是不可变签名资产，不能把后续 `main` 源码自动等同于该资产。
 
 `v0.1.11` 也是保留的不可变签名版本，但它的普通用户安装通过，Linux `--system`
@@ -25,7 +25,8 @@ Go `1.27.3`。2026-11-11 的依赖审计在脚本声明的 17 个目标中完成
 
 2026-11-26 对已安装 `v0.1.12` 的一个 Linux ARM64 CPython 3.12 runtime 执行物料审计：
 26 个目标中 2 个受影响、0 个未完成。受影响项为 Go 标准库 `1.27.3` 与 runtime pip
-`24.0`；初次错误标签展示已经复核纠正。`v0.1.12` 因此仍是带这两个历史 pin 的签名资产。
+`24.0`；初次错误标签展示已经复核纠正。Go 是历史 pin，pip 版本是该 runtime 安装样本的
+观测值，不是 `v0.1.12` 签名资产固定的 pip 版本。
 
 官方修复版本已核对为 Go `1.27.4` 与 pip `26.3`。当前未发布候选源码已固定这两个版本，
 其中 pip 使用官方 universal wheel 并校验 SHA256；
@@ -124,21 +125,22 @@ Ubuntu 24.04 + WSL2，WSL1 会在任何 apt 或系统配置前被拒绝。user-o
 
 ## 固定版本和安装选项
 
-固定安装最新正式版：
+从 [GitHub Releases](https://github.com/sunpcm/DevOpsToolkit/releases) 确认已发布的签名目标版本，
+先设置 `VERSION`，再固定安装：
 
 ```bash
-/bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/sunpcm/DevOpsToolkit/main/install.sh)" -- --version v0.1.12
+/bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/sunpcm/DevOpsToolkit/main/install.sh)" -- --version "${VERSION:?请先设置目标签名版本}"
 ```
 
 也可以通过环境变量指定：
 
 ```bash
-DEVOPS_TOOLKIT_VERSION=v0.1.12 \
+DEVOPS_TOOLKIT_VERSION="${VERSION:?请先设置目标签名版本}" \
   /bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/sunpcm/DevOpsToolkit/main/install.sh)"
 ```
 
 `v0.1.11` 只应作为已有历史资产的迁移来源。若在该版本上使用 `--system`，安装器会安全中止；
-应先使用包含修复的 `v0.1.12`，不要把放宽权限或绕过检查当作解决办法。
+应使用包含该修复的已签名新版本（修复首次发布于 `v0.1.12`），不要放宽权限或绕过检查。
 
 只安装、不启动向导：
 
@@ -160,7 +162,19 @@ DEVOPS_TOOLKIT_VERSION=v0.1.12 \
 
 ## 升级
 
-重新执行安装命令会解析当前 latest，即 `v0.1.12`。普通用户升级已在 Ubuntu 24.04 ARM64
+新版安装器省略版本时解析当时的 latest，具体版本以官方签名 Release 为准。
+从 `v0.1.12` 等旧版首次迁移时，先独立取得并验证可信新版 installer，
+在原安装范围使用它安装明确支持 lifecycle 的已签名新版本，例如：
+
+```bash
+bash /path/to/verified-new/install.sh --no-run --version "${VERSION:?请先设置目标签名版本}"
+```
+
+请按原安装范围明确追加 `--user` 或 `--system`；system 操作需要 root。
+迁移完成后优先使用 `devops-toolkit update [VERSION]`（方括号表示可选），
+不要依赖旧版 installer 获取新锁协议。
+
+历史普通用户升级已在 Ubuntu 24.04 ARM64
 和 x86_64 Docker 严格隔离容器上从 `v0.1.11` 验证；重复安装 `v0.1.12` 时仍会重新执行
 签名校验，并复用已有 release 目录和自检通过的 runtime。ARM64 VM 和 x86_64 容器内的
 重复安装都核对 release/runtime 的 inode 和 mtime 不变。安装器会保留旧版本目录；重复安装相同版本会确保
@@ -169,7 +183,7 @@ DEVOPS_TOOLKIT_VERSION=v0.1.12 \
 安装或升级到指定版本：
 
 ```bash
-/bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/sunpcm/DevOpsToolkit/main/install.sh)" -- --version v0.1.12 --no-run
+/bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/sunpcm/DevOpsToolkit/main/install.sh)" -- --version "${VERSION:?请先设置目标签名版本}" --no-run
 devops-toolkit --version
 ```
 
@@ -180,12 +194,21 @@ devops-toolkit --version
 - root：`/opt/devops-toolkit/tools/`
 - 普通用户：`~/.local/share/devops-toolkit/tools/`
 
-## 手工回滚
+## 回滚
 
-先确认旧版本可执行，再原子替换 `current`。root 安装示例：
+包含 lifecycle 的安装优先使用受安装根锁保护的回滚命令（system 安装须由 root 执行）：
 
 ```bash
-export PREVIOUS_VERSION=v0.1.12
+devops-toolkit versions
+devops-toolkit rollback "${PREVIOUS_VERSION:?请先设置已安装的目标版本}"
+```
+
+下列手工步骤仅适用于不支持 lifecycle 的历史安装，且必须先确认没有其他安装或版本切换操作正在运行，
+不适用于新版的日常回滚。先确认旧版本可执行，再原子替换 `current`。root 历史示例：
+
+```bash
+: "${PREVIOUS_VERSION:?请先设置已安装的目标版本}"
+export PREVIOUS_VERSION
 test -x "/opt/devops-toolkit/releases/${PREVIOUS_VERSION}/bin/devops-toolkit"
 python3 - <<'PY'
 import os

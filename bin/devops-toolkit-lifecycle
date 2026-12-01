@@ -1203,6 +1203,11 @@ def command_update(args: argparse.Namespace) -> int:
             "请按 installer 输出的恢复提示重试；不要删除未知 release/runtime。"
         )
     new_version = current_release_version(base)
+    if args.version and new_version != args.version:
+        raise LifecycleError(
+            f"请求更新到 {args.version}，但 current 已指向 {new_version}；"
+            "可能有并发状态变更，未自动恢复或覆盖 current。"
+        )
     try:
         new_details = verify_release(base, new_version)
     except BaseException as update_error:
@@ -1231,6 +1236,12 @@ def command_update(args: argparse.Namespace) -> int:
             f"更新后的 {new_version} 自检失败，且未自动恢复："
             f"{update_error}；{detail or '请人工检查 current'}"
         ) from update_error
+    observed_version = current_release_version(base)
+    if observed_version != new_version:
+        raise LifecycleError(
+            f"更新自检期间 current 已从 {new_version} 变为 {observed_version}；"
+            "未覆盖并发操作结果。"
+        )
     print(f"更新完成：{current_version} -> {new_version}；历史 release 已保留。")
     print(f"当前验证范围：{new_details['scope']}。")
     return 0
