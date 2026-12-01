@@ -2,21 +2,67 @@
 
 推荐通过 GitHub Release 安装固定构建产物。安装器会校验 SHA256、Sigstore 签名身份、包内路径与版本，再切换统一命令 `devops-toolkit`。
 
-截至 2026-11-11，最新正式 Release 是 `v0.1.10`，来源提交为
-`571a5fef119055470d33ff478c0f69ba0524b1c5`。本文校准时的 `main` 为
-`1c316b84816a87e6b7b6a8dd3ecac58d30943697`，包含正式 Release 之后的提交；
-安装 `v0.1.10` 得到的是不可变签名资产，不包含此后进入 `main` 的改动。
+包含 lifecycle 的新安装支持只读 `devops-toolkit versions`、`devops-toolkit verify`，
+以及安全 `update`、`rollback VERSION`。旧 system 元数据权限、完整检查范围、锁恢复和
+runtime pip 升级边界见 [安装器生命周期、验证与恢复](INSTALLER_LIFECYCLE.md)。
 
-`v0.1.10` 仍包含 uv `0.9.18` 和旧 NVM 固定 commit。独立审计确认这两个旧固定值存在已知漏洞
-记录，因此该版本只是一项历史签名资产，不能无条件作为当前生产安全基线。当前候选源码已固定
-uv `0.13.7`、NVM `v0.41.0`
-（commit `4e8758a801eea9479b32a904f31093e410ddaba4`）、Node `24.22.2` 和 Go `1.27.3`。
-2026-11-11 已在一次性 Ubuntu 22.04/24.04 ARM64 VM 上完成限定的 user-only 组件升级验收：
-第二次运行满足 `changed=0`、`unreachable=0`、`failed=0`，严格主机指纹 SSH 后的新
-Bash/Zsh 登录版本正确，旧 goenv v2 + Go `1.26.7`、插件与自定义 Go 策略 hash 未变，
-旧 Node `24.11.1` 和托管 Go `1.27.1` 仍可运行，NVM 用户文件保留。该结果只覆盖组件升级，
-不替代完整候选或 Release 验收；修复尚未发布，不能把当前源码更新当作对 `v0.1.10`
-已安装资产的修复。
+历史验收记录：2026-11-26 的正式 Release `v0.1.12` 来源提交为
+`9ef2afacadc60057d00df0be37ceb1cc72f530cb`；当时远端 `main` 也指向该提交。
+安装 `v0.1.12` 得到的是不可变签名资产，不能把后续 `main` 源码自动等同于该资产。
+
+`v0.1.11` 也是保留的不可变签名版本，但它的普通用户安装通过，Linux `--system`
+在切换 `current` 前因误判可信 venv 的 `lib64 -> lib` 链接而安全中止。`v0.1.12`
+修复该系统安装问题后重新发布，没有覆盖 `v0.1.11` 的标签或资产。
+
+`v0.1.10` 仍固定 uv `0.9.18` 和旧 NVM commit；独立审计确认它们命中已知漏洞记录。
+因此 `v0.1.10` 只是历史签名资产，不能作为当前生产安全基线，也不推荐用于新安装。
+
+`v0.1.12` 已固定 uv `0.13.7`、NVM `v0.41.0`
+（commit `4e8758a801eea9479b32a904f31093e410ddaba4`）、Node `24.22.2` 和
+Go `1.27.3`。2026-11-11 的依赖审计在脚本声明的 17 个目标中完成全部查询，结果为
+0 匹配、0 未完成；该范围不包含 collections、预编译二进制、apt/Homebrew、二进制 SBOM
+和未登记的传递依赖，不能外推为全面无漏洞。
+
+2026-11-26 对已安装 `v0.1.12` 的一个 Linux ARM64 CPython 3.12 runtime 执行物料审计：
+26 个目标中 2 个受影响、0 个未完成。受影响项为 Go 标准库 `1.27.3` 与 runtime pip
+`24.0`；初次错误标签展示已经复核纠正。Go 是历史 pin，pip 版本是该 runtime 安装样本的
+观测值，不是 `v0.1.12` 签名资产固定的 pip 版本。
+
+官方修复版本已核对为 Go `1.27.4` 与 pip `26.3`。当前未发布候选源码已固定这两个版本，
+其中 pip 使用官方 universal wheel 并校验 SHA256；
+这两个精确坐标截至 2026-11-26 的 OSV 查询均为 0 匹配。该修复尚未签名发布，不会追溯
+修改 `v0.1.12`。ARM64 上另以已安装 `v0.1.12` 包做了一次 Go 版本 override 测试，
+二次运行 `changed=0`，旧版本、用户“禁用工具”策略和旧目录 sentinel 保留；这不等同于
+完整候选、复杂 goenv v2 迁移或新 Release 验收。
+
+发布前还以精确来源提交 `9ef2afacadc60057d00df0be37ceb1cc72f530cb` 在一次性
+Ubuntu 22.04/24.04 ARM64 上通过源码 VM 门禁；报告 SHA256 为
+`cd8274b4660913fad500389690afae64daad02c7f2094431c31aa0bd1ef0393e`。
+同一发布在 Ubuntu 24.04 ARM64 上验证了从 `v0.1.11` 升级、全新普通用户安装、系统安装，
+以及三种场景的重复安装；三者均核对为 3,728 个文件。系统 launcher 可由普通用户执行，
+`doctor --no-network` 的非网络项通过。
+
+2026-11-26 又在 Ubuntu 24.04 ARM64 Multipass 真实 VM 中使用固定 `v0.1.12` 安装器和
+官方签名资产，完成普通用户 `v0.1.11` 安装到 `v0.1.12` 升级、重复安装、手工回滚/前滚、
+全新系统安装，以及普通用户系统 launcher/`doctor --no-network` 检查。重复安装保持
+release/runtime 的 inode 和 mtime 不变。由已安装包执行的 user-only Playbook 只覆盖
+Git + uv：首次 `changed=11`，第二次 `changed=0`、`unreachable=0`、`failed=0`，
+uv 为 `0.13.7` aarch64。该证据关闭本轮 `v0.1.12` 普通用户链路的回滚/前滚缺口。
+
+2026-11-26 另在原生 x86_64 Ubuntu 24.04 Docker 严格隔离容器中完成限定验收。该环境明确
+不是 VM；容器未启用特权模式或提权，也未挂载宿主目录。使用 `v0.1.12` 精确来源 SHA 的
+签名安装器和 Release 资产后，从 `v0.1.11` 普通用户安装升级到 `v0.1.12`，重复安装保持
+release/runtime 的 inode 和 mtime 不变，并完成手工回滚到 `v0.1.11`、再次前滚到
+`v0.1.12` 及全新系统安装。普通用户可从系统 launcher 执行版本检查，本地
+`doctor --no-network` 无失败项。由签名包执行的 user-only Playbook 只验证 Git + uv 子集：
+首次 `changed=11`，第二次 `changed=0`、`unreachable=0`、`failed=0`，uv 为
+`0.13.7` x86_64。
+
+该容器结果不替代完整 amd64 VM/平台验收，也不覆盖 Node/Go 复杂迁移、全部交互配置、真实
+WSL2 或 macOS 系统模式。ARM64 真实 VM 结果也只覆盖上述安装生命周期和 Git + uv 子集，
+由已安装签名包执行完整交互 Playbook 或全系统 bootstrap 仍待验收。
+跨平台报告字段和正式 Release 验收边界见
+[跨平台 VM 与正式 Release 验收](PLATFORM_ACCEPTANCE.md)。
 
 ## 快速安装
 
@@ -58,10 +104,10 @@ Ubuntu 22.04 / Python 3.10 可作为远程受管目标，但不支持本机或 W
 只支持 x86_64/aarch64 的 Ubuntu 24.04；macOS 控制端支持 x86_64/arm64。WSL 初始化只支持
 Ubuntu 24.04 + WSL2，WSL1 会在任何 apt 或系统配置前被拒绝。user-only 的可选系统依赖安装
 只允许 x86_64/aarch64 的 Ubuntu 22.04/24.04；纯 HOME 模式不需要该 apt 边界。
-受支持的 Ansible 控制端迁移已随 `v0.1.9`、`v0.1.10` 正式发布：`v0.1.9` 已提供
-Python 3.12–3.14、隔离 `ansible-core 2.21.4` runtime 和能力输出；`v0.1.10`
-补齐 `current/bin/*` 物理路径解析及完整安装/回滚证据。上述边界适用于最新正式版
-`v0.1.10`，不适用于仍要求旧控制端基线的历史版本。
+受支持的 Ansible 控制端迁移已随 `v0.1.9`、`v0.1.10`、`v0.1.11`、`v0.1.12`
+正式发布：`v0.1.9` 已提供 Python 3.12–3.14、隔离 `ansible-core 2.21.4` runtime
+和能力输出；`v0.1.10` 补齐 `current/bin/*` 物理路径解析；`v0.1.12` 补齐 Linux
+系统安装对可信 venv 链接的处理。上述边界适用于 `v0.1.12`，不适用于仍要求旧控制端基线的历史版本。
 
 ## 安装器验证顺序
 
@@ -79,18 +125,22 @@ Python 3.12–3.14、隔离 `ansible-core 2.21.4` runtime 和能力输出；`v0.
 
 ## 固定版本和安装选项
 
-历史签名资产安装示例（`v0.1.10` 仍含上述旧依赖，不代表当前安全基线）：
+从 [GitHub Releases](https://github.com/sunpcm/DevOpsToolkit/releases) 确认已发布的签名目标版本，
+先设置 `VERSION`，再固定安装：
 
 ```bash
-/bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/sunpcm/DevOpsToolkit/main/install.sh)" -- --version v0.1.10
+/bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/sunpcm/DevOpsToolkit/main/install.sh)" -- --version "${VERSION:?请先设置目标签名版本}"
 ```
 
 也可以通过环境变量指定：
 
 ```bash
-DEVOPS_TOOLKIT_VERSION=v0.1.10 \
+DEVOPS_TOOLKIT_VERSION="${VERSION:?请先设置目标签名版本}" \
   /bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/sunpcm/DevOpsToolkit/main/install.sh)"
 ```
+
+`v0.1.11` 只应作为已有历史资产的迁移来源。若在该版本上使用 `--system`，安装器会安全中止；
+应使用包含该修复的已签名新版本（修复首次发布于 `v0.1.12`），不要放宽权限或绕过检查。
 
 只安装、不启动向导：
 
@@ -112,15 +162,28 @@ DEVOPS_TOOLKIT_VERSION=v0.1.10 \
 
 ## 升级
 
-重新执行安装命令可解析当前 latest。此时 latest 仍是含旧依赖的 `v0.1.10`，重复执行不能把它
-升级为尚未发布的源码候选；待包含安全修复的正式 Release 发布并完成安装验收后，才能把 latest
-作为相应修复的分发路径。安装器会保留旧版本目录；重复安装相同版本会复用已验证文件，并确保该版本
-的 Ansible collections 已就绪。
+新版安装器省略版本时解析当时的 latest，具体版本以官方签名 Release 为准。
+从 `v0.1.12` 等旧版首次迁移时，先独立取得并验证可信新版 installer，
+在原安装范围使用它安装明确支持 lifecycle 的已签名新版本，例如：
+
+```bash
+bash /path/to/verified-new/install.sh --no-run --version "${VERSION:?请先设置目标签名版本}"
+```
+
+请按原安装范围明确追加 `--user` 或 `--system`；system 操作需要 root。
+迁移完成后优先使用 `devops-toolkit update [VERSION]`（方括号表示可选），
+不要依赖旧版 installer 获取新锁协议。
+
+历史普通用户升级已在 Ubuntu 24.04 ARM64
+和 x86_64 Docker 严格隔离容器上从 `v0.1.11` 验证；重复安装 `v0.1.12` 时仍会重新执行
+签名校验，并复用已有 release 目录和自检通过的 runtime。ARM64 VM 和 x86_64 容器内的
+重复安装都核对 release/runtime 的 inode 和 mtime 不变。安装器会保留旧版本目录；重复安装相同版本会确保
+该版本的 Ansible collections 已就绪。
 
 安装或升级到指定版本：
 
 ```bash
-/bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/sunpcm/DevOpsToolkit/main/install.sh)" -- --version v0.1.10 --no-run
+/bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/sunpcm/DevOpsToolkit/main/install.sh)" -- --version "${VERSION:?请先设置目标签名版本}" --no-run
 devops-toolkit --version
 ```
 
@@ -131,12 +194,21 @@ devops-toolkit --version
 - root：`/opt/devops-toolkit/tools/`
 - 普通用户：`~/.local/share/devops-toolkit/tools/`
 
-## 手工回滚
+## 回滚
 
-先确认旧版本可执行，再原子替换 `current`。root 安装示例：
+包含 lifecycle 的安装优先使用受安装根锁保护的回滚命令（system 安装须由 root 执行）：
 
 ```bash
-export PREVIOUS_VERSION=v0.1.9
+devops-toolkit versions
+devops-toolkit rollback "${PREVIOUS_VERSION:?请先设置已安装的目标版本}"
+```
+
+下列手工步骤仅适用于不支持 lifecycle 的历史安装，且必须先确认没有其他安装或版本切换操作正在运行，
+不适用于新版的日常回滚。先确认旧版本可执行，再原子替换 `current`。root 历史示例：
+
+```bash
+: "${PREVIOUS_VERSION:?请先设置已安装的目标版本}"
+export PREVIOUS_VERSION
 test -x "/opt/devops-toolkit/releases/${PREVIOUS_VERSION}/bin/devops-toolkit"
 python3 - <<'PY'
 import os
@@ -154,6 +226,11 @@ devops-toolkit --version
 普通用户把 `base` 改为 `Path.home() / ".local/share/devops-toolkit"`。回滚只切换链接，不删除任何版本。
 隔离 runtime 按 core 补丁版本共存，切回旧 Release 不会删除新 runtime；旧 Release 的运行时要求以该版本签名包内代码为准。
 若新 runtime 安装中断且目录缺少 `.ready`，安装器会拒绝覆盖并保持 `current` 不变；先检查目录与日志，确认无需保留后再移走该特定目录重试。
+
+以上是手工操作说明。历史上 `v0.1.10` 已完成真实环境中的安装、回滚和再次前滚。
+2026-11-26，`v0.1.12` 在 Ubuntu 24.04 ARM64 Multipass 真实 VM 和 x86_64 Docker
+严格隔离容器中都完成了普通用户手工回滚到 `v0.1.11` 及再次前滚。ARM64 VM 结果关闭了
+该普通用户链路的缺口；x86_64 容器结果仍不替代完整 amd64 VM。
 
 ## 从源码运行
 
@@ -193,7 +270,8 @@ runtime、collections、SSH 或目标 OS 现状已经通过检查；运行状态
 
 ## 只读 doctor / preflight
 
-只读 doctor 已包含在 `v0.1.9` 和最新正式版 `v0.1.10` 中。
+只读 doctor 已包含在 `v0.1.9` 及之后的正式版本中；`v0.1.12` 已由普通用户从系统
+launcher 执行并通过非网络检查。
 安装后运行 `devops-toolkit doctor`；源码 checkout 用 `./bin/devops-toolkit doctor`。
 默认只检查当前控制端的受支持平台、Python、Ansible runtime、锁定 collection 元数据、
 `ansible.cfg` 的 host-key/全局提权设置、可用磁盘和到 GitHub/Docker 官方端点的 TCP/443。
@@ -277,7 +355,7 @@ curl -I https://tuf-repo-cdn.sigstore.dev
 ### 内置 collections 与旧版本兼容
 
 从 `v0.1.5` 起，Release tarball 内置并签名覆盖固定版本的 Ansible collections。
-2.21 控制端迁移已随 `v0.1.9`、`v0.1.10` 正式发布，内置 `ansible.posix`、
+2.21 控制端迁移已随 `v0.1.9` 及之后的正式版本发布，`v0.1.12` 内置 `ansible.posix`、
 `community.general` 和其传递依赖 `community.library_inventory_filtering_v1`。
 Release 构建先按 `ansible/collections.lock.json` 校验原始
 tarball SHA256，再校验安装后的 manifest；安装器会核对 lock 摘要、manifest 和版本标记。安装阶段不再访问 Ansible Galaxy；
@@ -301,9 +379,9 @@ curl -fsSL -o /tmp/devops-toolkit-install.sh \
   https://raw.githubusercontent.com/sunpcm/DevOpsToolkit/main/install.sh
 
 sudo env \
-  DEVOPS_TOOLKIT_DOWNLOAD_BASE="https://可信镜像.example/DevOpsToolkit/releases/download/v0.1.10" \
+  DEVOPS_TOOLKIT_DOWNLOAD_BASE="https://可信镜像.example/DevOpsToolkit/releases/download/v0.1.12" \
   DEVOPS_TOOLKIT_COSIGN_BASE="https://可信镜像.example/sigstore/cosign/releases/download/v3.1.1" \
-  bash /tmp/devops-toolkit-install.sh --version v0.1.10
+  bash /tmp/devops-toolkit-install.sh --version v0.1.12
 ```
 
 `DEVOPS_TOOLKIT_DOWNLOAD_BASE` 必须直接包含三个固定名资产；`DEVOPS_TOOLKIT_COSIGN_BASE`

@@ -14,7 +14,7 @@ if [[ "${COLLECTION_LOCK}" != "${ROOT_DIR}/ansible/collections.lock.json" && \
   exit 1
 fi
 
-if [[ ! "${VERSION}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([._-][A-Za-z0-9.-]+)?$ ]]; then
+if [[ ! "${VERSION}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([._+-][A-Za-z0-9.-]+)?$ ]]; then
   echo "用法：$0 v0.1.0 [输出目录]" >&2
   exit 1
 fi
@@ -52,7 +52,10 @@ python3 "${ROOT_DIR}/scripts/verify-collection-lock.py" \
 printf '%s\n' "${VERSION}" >"${PACKAGE_DIR}/VERSION"
 find "${PACKAGE_DIR}" -type d -name '__pycache__' -prune -exec rm -rf {} +
 find "${PACKAGE_DIR}" -type f \( -name '*.pyc' -o -name '.DS_Store' -o -name '._*' \) -delete
-chmod 0755 "${PACKAGE_DIR}/bin/devops-toolkit" "${PACKAGE_DIR}/install.sh"
+chmod 0755 \
+  "${PACKAGE_DIR}/bin/devops-toolkit" \
+  "${PACKAGE_DIR}/bin/devops-toolkit-lifecycle" \
+  "${PACKAGE_DIR}/install.sh"
 
 rm -f \
   "${OUTPUT_DIR}/devops-toolkit.tar.gz" \

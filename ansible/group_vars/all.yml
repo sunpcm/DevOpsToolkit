@@ -26,7 +26,7 @@ git_pull_rebase: "false"
 
 nvm_version: 4e8758a801eea9479b32a904f31093e410ddaba4
 node_version: "24.22.2"
-go_version: "1.27.3"
+go_version: "1.27.4"
 uv_version: "0.13.7"
 uv_artifacts:
   x86_64:

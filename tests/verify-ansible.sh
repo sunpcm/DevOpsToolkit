@@ -115,6 +115,8 @@ python3 -c 'import sys; from pathlib import Path; p=Path(sys.argv[1]); compile(p
 python3 -c 'import sys; from pathlib import Path; p=Path(sys.argv[1]); compile(p.read_text(), str(p), "exec")' \
   "${ROOT_DIR}/bin/devops-toolkit-doctor"
 python3 -c 'import sys; from pathlib import Path; p=Path(sys.argv[1]); compile(p.read_text(), str(p), "exec")' \
+  "${ROOT_DIR}/bin/devops-toolkit-lifecycle"
+python3 -c 'import sys; from pathlib import Path; p=Path(sys.argv[1]); compile(p.read_text(), str(p), "exec")' \
   "${ROOT_DIR}/AcmeConfig/libexec/acme-manager"
 python3 "${ROOT_DIR}/scripts/verify-collection-lock.py" \
   --lock "${ROOT_DIR}/ansible/collections.lock.json" \
@@ -132,6 +134,9 @@ python3 "${ROOT_DIR}/tests/test-orchestration.py"
 python3 "${ROOT_DIR}/tests/test-vm-evidence.py"
 python3 "${ROOT_DIR}/tests/test-verify-collection-lock.py"
 python3 "${ROOT_DIR}/tests/test-dependency-audit.py"
+python3 "${ROOT_DIR}/tests/test-release-inventory.py"
+python3 "${ROOT_DIR}/tests/test-lifecycle.py"
+python3 "${ROOT_DIR}/tests/test-multipass-release-acceptance.py"
 python3 "${ROOT_DIR}/tests/test-ssh-security.py"
 python3 "${ROOT_DIR}/AcmeConfig/tests/test_acme_manager.py"
 bash "${ROOT_DIR}/AcmeConfig/tests/test-log-permissions.sh"

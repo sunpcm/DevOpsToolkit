@@ -11,20 +11,164 @@ permissions:
 
 jobs:
   report:
+    name: Dependency audit (Python ${{ matrix.python }})
     runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        python:
+          - "3.12"
+          - "3.13"
+          - "3.14"
     steps:
       - name: Checkout
         uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+
+      - name: Set up Python
+        uses: actions/setup-python@e797f83bcb11b83ae66e0230d6156d7c80228e7c # v6.0.0
+        with:
+          python-version: ${{ matrix.python }}
+
+      - name: Create isolated runtime from the exact core pin
+        id: runtime
+        continue-on-error: true
+        shell: bash
+        run: |
+          set -euo pipefail
+          core_version="$(awk -F '==' '$1 == "ansible-core" { print $2; exit }' requirements-dev.txt)"
+          runtime_pip_version="$(awk -F '"' '$1 == "readonly RUNTIME_PIP_VERSION=" { print $2; exit }' install.sh)"
+          runtime_pip_wheel_url="$(awk -F '"' '$1 == "readonly RUNTIME_PIP_WHEEL_URL=" { print $2; exit }' install.sh)"
+          runtime_pip_wheel_sha256="$(
+            awk -F '"' '$1 == "readonly RUNTIME_PIP_WHEEL_SHA256=" { print $2; exit }' install.sh
+          )"
+          if [[ -z "${core_version}" ]]; then
+            echo "::error::requirements-dev.txt 缺少精确的 ansible-core pin。"
+            exit 1
+          fi
+          if [[ ! "${core_version}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::ansible-core pin 不是完整 X.Y.Z：${core_version}"
+            exit 1
+          fi
+          if [[ -z "${runtime_pip_version}" || ! "${runtime_pip_version}" =~ ^[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::install.sh 缺少或提供了无效的 RUNTIME_PIP_VERSION。"
+            exit 1
+          fi
+          if [[ ! "${runtime_pip_wheel_sha256}" =~ ^[0-9a-f]{64}$ ]]; then
+            echo "::error::install.sh RUNTIME_PIP_WHEEL_SHA256 不是小写 SHA256。"
+            exit 1
+          fi
+          python3 - "${runtime_pip_wheel_url}" "${runtime_pip_version}" <<'PY'
+          import sys
+          from urllib.parse import unquote, urlsplit
+
+          url, version = sys.argv[1:]
+          parsed = urlsplit(url)
+          expected = f"pip-{version}-py3-none-any.whl"
+          filename = unquote(parsed.path).rsplit("/", 1)[-1]
+          if (
+              parsed.scheme != "https"
+              or parsed.hostname != "files.pythonhosted.org"
+              or "@" in parsed.netloc
+              or parsed.query
+              or parsed.fragment
+              or filename != expected
+          ):
+              raise SystemExit("RUNTIME_PIP_WHEEL_URL 不是预期的 Pythonhosted wheel URL")
+          PY
+          runtime_dir="${RUNNER_TEMP}/dependency-audit-runtime-${GITHUB_RUN_ID}"
+          runtime_dir="${runtime_dir}-${GITHUB_RUN_ATTEMPT}-py${{ matrix.python }}"
+          runtime_python="${runtime_dir}/bin/python"
+          pip_wheel="${RUNNER_TEMP}/pip-${runtime_pip_version}-py3-none-any.whl"
+          curl \
+            --fail \
+            --show-error \
+            --silent \
+            --location \
+            --proto '=https' \
+            --proto-redir '=https' \
+            --retry 2 \
+            --connect-timeout 15 \
+            --max-time 120 \
+            --output "${pip_wheel}" \
+            "${runtime_pip_wheel_url}"
+          actual_sha256="$(sha256sum "${pip_wheel}" | awk '{print $1}')"
+          if [[ "${actual_sha256}" != "${runtime_pip_wheel_sha256}" ]]; then
+            echo "::error::固定 Pip wheel SHA256 校验失败。"
+            exit 1
+          fi
+          python3 -m venv --without-pip "${runtime_dir}"
+          PIP_CONFIG_FILE=/dev/null PIP_DISABLE_PIP_VERSION_CHECK=1 \
+            "${runtime_python}" -I -B - "${pip_wheel}" <<'PY'
+          import runpy
+          import sys
+
+          wheel = sys.argv[1]
+          sys.path.insert(0, wheel)
+          sys.argv = [
+              "pip",
+              "install",
+              "--no-index",
+              "--no-deps",
+              "--no-cache-dir",
+              "--disable-pip-version-check",
+              "--force-reinstall",
+              wheel,
+          ]
+          runpy.run_module("pip.__main__", run_name="__main__", alter_sys=True)
+          PY
+          pip_version="$("${runtime_python}" -I -B -c 'from importlib.metadata import version; print(version("pip"))')"
+          if [[ "${pip_version}" != "${runtime_pip_version}" ]]; then
+            echo "::error::runtime Pip 版本 ${pip_version} 与固定值 ${runtime_pip_version} 不一致。"
+            exit 1
+          fi
+          PIP_CONFIG_FILE=/dev/null PIP_DISABLE_PIP_VERSION_CHECK=1 PIP_NO_INPUT=1 \
+            "${runtime_python}" -I -B -m pip install \
+            --no-cache-dir \
+            --disable-pip-version-check \
+            --no-input \
+            --only-binary=:all: \
+            "ansible-core==${core_version}"
+          "${runtime_python}" -I -B - "${core_version}" "${runtime_pip_version}" <<'PY'
+          import sys
+          from importlib.metadata import version
+
+          expected_core, expected_pip = sys.argv[1:]
+          actual_core = version("ansible-core")
+          actual_pip = version("pip")
+          if actual_core != expected_core or actual_pip != expected_pip:
+              raise SystemExit(
+                  f"runtime metadata mismatch: pip={actual_pip}, ansible-core={actual_core}"
+              )
+          PY
+          echo "runtime_python=${runtime_dir}/bin/python" >>"${GITHUB_OUTPUT}"
 
       - name: Generate read-only dependency report
         id: audit
         shell: bash
         run: |
-          # 离线固定值一致性检查 + OSV 已知漏洞查询。无论是否发现漏洞、查询是否
-          # 未完成，都保留可读报告，再在后续步骤显式判定失败，避免被误报为「安全」。
+          # 固定值一致性、一次真实隔离 runtime 的 metadata 快照和 OSV 只读查询。
+          # 安装、探测、查询任一失败都保留 Markdown 与 CycloneDX，再在后续步骤判失败。
           set +e
+          core_version="$(awk -F '==' '$1 == "ansible-core" { print $2; exit }' requirements-dev.txt)"
+          runtime_pip_version="$(awk -F '"' '$1 == "readonly RUNTIME_PIP_VERSION=" { print $2; exit }' install.sh)"
+          if [[ ! "${core_version}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            core_version="MISSING"
+          fi
+          if [[ ! "${runtime_pip_version}" =~ ^[0-9]+\.[0-9]+$ ]]; then
+            runtime_pip_version="MISSING"
+          fi
+          runtime_dir="${RUNNER_TEMP}/dependency-audit-runtime-${GITHUB_RUN_ID}"
+          runtime_python="${runtime_dir}-${GITHUB_RUN_ATTEMPT}-py${{ matrix.python }}/bin/python"
+          if [[ "${{ steps.runtime.outcome }}" != "success" ]]; then
+            echo "::error::隔离 runtime 安装步骤失败；强制以不可用解释器生成 incomplete 工件。"
+            runtime_python="${runtime_dir}-unavailable-${GITHUB_RUN_ATTEMPT}-py${{ matrix.python }}/bin/python"
+          fi
           python3 scripts/dependency-audit.py \
             --check-security \
+            --runtime-python "${runtime_python}" \
+            --runtime-expect "ansible-core==${core_version}" \
+            --runtime-expect "pip==${runtime_pip_version}" \
+            --runtime-inventory dependency-audit-runtime.cdx.json \
             --output dependency-audit.md
           audit_exit=$?
           set -e
@@ -34,19 +178,29 @@ jobs:
             echo "::error::依赖审计未能生成报告文件。"
             audit_exit=1
           fi
+          if [[ ! -f dependency-audit-runtime.cdx.json ]]; then
+            echo "::error::依赖审计未能生成 CycloneDX runtime 物料清单。"
+            audit_exit=1
+          fi
+          if [[ "${{ steps.runtime.outcome }}" != "success" ]]; then
+            echo "::error::隔离 runtime 安装步骤失败；Markdown 与 CycloneDX 已记录 incomplete。"
+            audit_exit=1
+          fi
           echo "audit_exit=${audit_exit}" >>"${GITHUB_OUTPUT}"
           exit 0
 
-      - name: Upload report
+      - name: Upload report and runtime inventory
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: dependency-audit-${{ github.run_id }}
-          path: dependency-audit.md
+          name: dependency-audit-${{ github.run_id }}-py${{ matrix.python }}
+          path: |
+            dependency-audit.md
+            dependency-audit-runtime.cdx.json
           if-no-files-found: error
           retention-days: 90
 
       - name: Fail on known vulnerabilities or incomplete check
         if: steps.audit.outputs.audit_exit != '0'
         run: |
-          echo "::error::依赖审计发现已知漏洞或查询未完成，请查看报告。"
+          echo "::error::依赖审计发现已知漏洞、runtime 不匹配或检查未完成，请查看 Markdown 与 CycloneDX。"
           exit 1

@@ -1,7 +1,24 @@
 # 发布流程
 
 本文是发布操作手册。发布产物的安全模型（SHA256 + Sigstore 双重校验、GitHub 加固）见
-[发布供应链安全](SUPPLY_CHAIN_SECURITY.md)。
+[发布供应链安全](SUPPLY_CHAIN_SECURITY.md)，跨架构 VM 报告和 schema 2 契约见
+[跨平台 VM 与正式 Release 验收](PLATFORM_ACCEPTANCE.md)。
+
+截至 2026-11-26，最新正式 Release 为 `v0.1.12`，来源提交是
+`9ef2afacadc60057d00df0be37ceb1cc72f530cb`，远端 `main` 也指向该提交。
+`v0.1.11` 因 Linux `--system` 在切换 `current` 前安全中止而保留为历史签名版本；
+修复后的 `v0.1.12` 没有覆盖它。
+
+`v0.1.12` 的发布前 VM 回执绑定同一精确来源 SHA，`result=passed`、`source_dirty=false`，
+SHA256 为 `cd8274b4660913fad500389690afae64daad02c7f2094431c31aa0bd1ef0393e`；
+受保护 `release` Environment 的审批回执也记录该 SHA 和报告摘要。以下是未来发布必须
+重新执行的门禁，历史通过不能替代下一次候选。
+
+发布后又以 `v0.1.12` 的固定安装器和官方签名资产补充了限定安装验收：Ubuntu 24.04
+ARM64 Multipass 真实 VM 通过普通用户 `v0.1.11` 安装到 `v0.1.12` 升级、重复安装、
+回滚/前滚、系统安装和 Git + uv 子集；原生 x86_64 Docker 严格隔离容器通过同类安装
+生命周期，但容器不替代完整 amd64 VM。这些结果只针对已发布 `v0.1.12`，不表示后续
+候选或未发布代码已形成正式 Release，也不替代下文的发布前门禁。
 
 ## 一条铁律
 
@@ -32,8 +49,8 @@ test "$(git rev-parse HEAD)" = "$(git rev-parse origin/main)" || exit 1
 `./scripts/verify-dev.sh --bootstrap --python /path/to/python3.12-3.14` 创建仓库内隔离环境。
 
 发布前必须核对目标 SHA 实际引用的依赖 pin 和已确认的 security advisory。源码中的 pin 更新
-只有在进入候选、通过依赖检查与实际安装验收、再打入签名 Release 后才算修复已发布资产；
-不能把主线更新描述为已经修复旧的 `v0.1.10` 签名包，也不能把单次数据库零匹配当作完整安全保证。
+只有在进入候选、通过依赖检查与实际安装验收、再打入签名 Release 后才算形成新的已发布资产；
+不能把主线更新描述为已经修改旧版本，也不能把单次数据库零匹配当作完整安全保证。
 候选依赖审计必须运行：
 
 ```bash
@@ -45,6 +62,8 @@ python3 scripts/dependency-audit.py --check-security \
 HTTP、JSON、响应格式或分页上限而未完成。退出 0 只表示脚本声明覆盖的目标均完成查询且当前
 未匹配；它不覆盖 collections、uv/goenv/Cosign 预编译二进制、
 apt/Homebrew、二进制 SBOM 或未登记的传递依赖，不能据此宣称全面无漏洞。
+源码 pin、runtime 快照和 CycloneDX 产物的具体口径见
+[依赖审计与 runtime 物料清单](DEPENDENCY_AUDIT.md)。
 
 推 tag 前还必须在隔离测试主机上，为将要发布的精确 commit 手工运行一次性 VM 验收。
 该主机须事先具备 Multipass、SSH、Python 3.12–3.14、ansible-core 2.21.4 和已锁定的
@@ -57,15 +76,41 @@ test "${RELEASE_SHA}" = "$(git rev-parse origin/main)" || exit 1
 REPORT_FILE="$(mktemp "${TMPDIR:-/tmp}/devops-toolkit-vm-report.XXXXXX")"
 ./tests/multipass-smoke.sh run --with-faults --report "${REPORT_FILE}"
 python3 scripts/verify-vm-evidence.py verify-report \
-  --report "${REPORT_FILE}" --sha "${RELEASE_SHA}"
+  --report "${REPORT_FILE}" --sha "${RELEASE_SHA}" \
+  --expected-arch arm64
 shasum -a 256 "${REPORT_FILE}"
 ```
 
+上例对应当前 macOS Apple Silicon 宿主（宿主 `uname` 为 `Darwin` / `arm64`）；在 AMD64
+宿主执行时把 `--expected-arch arm64` 改为 `--expected-arch amd64`。目标架构必须由操作者按
+实际验收要求显式给出，不能从文件名或另一平台报告推断。
+
 保留原始报告及其 SHA256 到受控发布记录，不要提交含敏感信息的运行日志。检查报告中的
 `result=passed`、`source_sha=${RELEASE_SHA}`、`source_dirty=false`、`test_faults=1`、
-`cleanup_status=passed`，并确认清理后不存在遗留测试实例。报告必须在 8 天内；如果候选提交
-改变、报告过期、环境不同或失败，重新跑验收。没有安全可用的一次性 VM 时停止发布，不能用容器
-或 syntax check 代替。
+`cleanup_status=passed`、`schema=2`、`host_system`、`host_arch` 和两个 guest 的实际
+`uname -m`（`guest_architectures`），并确认清理后不存在遗留测试实例。架构别名可以归一化，
+但报告必须保留实际观测值。schema 1 仅用于历史归档，当前 `verify-report` 和
+`verify-matrix` 会拒绝它；不能把旧报告或手工补写的字段当作当次证据。
+`v0.1.12` 的 `main-vm.report` 是发布当时合同下的 schema 1 历史原件，仍可用于审计该次发布，
+但不是当前 schema 2 校验器的输入，也不应追溯补写成 schema 2。
+
+当任务明确需要同时收证两份报告时，可在 arm64 与 amd64 原生宿主分别通过单报告校验后，
+再执行可选组合校验：
+
+```bash
+python3 scripts/verify-vm-evidence.py verify-matrix \
+  --amd64-report "${AMD64_REPORT}" \
+  --arm64-report "${ARM64_REPORT}" \
+  --sha "${RELEASE_SHA}"
+```
+
+`verify-matrix` 只合并两份已经完成且同 SHA 的 schema 2 报告，不启动 VM，也不合成缺失证据。
+当前既有发布门禁仍要求一份通过的单架构报告；双架构矩阵是可选收证方式，本次没有把既有正式
+门禁升级为双架构必需。详细字段、宿主一致性和归档边界见
+[跨平台 VM 与正式 Release 验收](PLATFORM_ACCEPTANCE.md)。
+
+报告必须在 8 天内；如果候选提交改变、报告过期、环境不同或失败，重新跑验收。没有安全可用的
+一次性 VM 时停止发布，不能用容器或 syntax check 代替。
 工作流保存的已验证 collections 中间产物也保留 8 天，以覆盖人工审批窗口；审批前仍须分别核对
 VM 报告和中间产物未过期，不能因其中一项尚在有效期内就忽略另一项。
 
@@ -84,10 +129,9 @@ VM 报告和中间产物未过期，不能因其中一项尚在有效期内就�
 修复工作流后按新候选 SHA 重做同 SHA VM 验收，并使用未占用的新版本号。
 
 ```bash
-# 版本号遵循 vMAJOR.MINOR.PATCH。v0.1.2–v0.1.10 均已占用，其中 v0.1.8 的
-# Release 虽取消，标签也不可复用。v0.1.11 截至 2026-11-11 核对未占用，仅作为
-# 下一个 patch 的文档示例；实际打标签和 push 前仍须取得明确授权，并实时重新查重。
-VERSION=v0.1.11
+# 版本号遵循 vMAJOR.MINOR.PATCH。v0.1.2–v0.1.12 均已占用，其中 v0.1.8 的
+# Release 虽取消，标签也不可复用。先从已获授权且实时查重的新版本号设置 NEW_VERSION。
+VERSION="${NEW_VERSION:?先设置已授权且未占用的 NEW_VERSION}"
 git fetch --tags origin || exit 1
 if git show-ref --verify --quiet "refs/tags/${VERSION}"; then
   echo "版本号已经使用：${VERSION}" >&2
@@ -107,7 +151,13 @@ git tag -s "${VERSION}" origin/main -m "DevOpsToolkit ${VERSION}"
 推送后工作流会：下载并按 lock SHA256 验证固定 collection 归档 → 从归档安装并运行 `verify-ansible.sh` →
 将原始归档和已验证 collections 传给全新 release runner → 等待受保护 Environment 的人工审批 →
 构建固定名产物 → Cosign 用 GitHub OIDC 签名 → 自校验 Sigstore 身份与打包版本 →
+从已验签归档生成 collection-only CycloneDX inventory 并上传为 Actions artifact →
 创建 Release 并上传三个资产。release runner 本身不会从 PyPI 或 Ansible Galaxy 安装依赖。
+
+inventory artifact 名称为 `release-inventory-<tag>-<source-sha>`，保留 8 天。它不进入
+Release asset 列表，也没有单独签名；它证明的是该次 Actions run 中，已经通过 Sigstore 身份和
+SHA256 校验的固定归档包含哪些锁定 Ansible collections。它不覆盖 runtime、系统包、预编译二进制
+或完整依赖图，不能称为完整 SBOM。inventory 生成或上传失败时，工作流不会继续创建 Release。
 
 ## 发布后验证
 
@@ -116,13 +166,31 @@ gh run watch $(gh run list --workflow=Release --limit 1 --json databaseId -q '.[
 gh release view "${VERSION}" --json assets -q '.assets[].name'
 ```
 
-必须看到三个资产：
+必须只看到三个正式 Release 资产：
 
 ```
 devops-toolkit.tar.gz
 devops-toolkit.tar.gz.sha256
 devops-toolkit.tar.gz.sigstore.json
 ```
+
+collection inventory 不在上述列表中。应在 artifact 的 8 天保留期内从同一次 Actions run 下载并
+核对：
+
+```bash
+RUN_ID="$(gh run list --workflow=Release --limit 1 --json databaseId -q '.[0].databaseId')"
+RELEASE_SHA="$(gh run view "${RUN_ID}" --json headSha -q '.headSha')"
+EVIDENCE_DIR="$(mktemp -d)"
+gh run download "${RUN_ID}" \
+  --name "release-inventory-${VERSION}-${RELEASE_SHA}" \
+  --dir "${EVIDENCE_DIR}"
+python3 -m json.tool \
+  "${EVIDENCE_DIR}/devops-toolkit-${VERSION}-${RELEASE_SHA}-release-inventory.cdx.json" >/dev/null
+rm -rf "${EVIDENCE_DIR}"
+```
+
+下载成功只证明 Actions artifact 可读取且 JSON 语法有效；inventory 自身没有独立签名，不能把
+这次检查表述为 inventory 已签名或已成为第四个 Release asset。
 
 确认签名 tarball 内包含精确的 collection 标记：
 
@@ -155,12 +223,12 @@ curl -fsSL -o /dev/null -w "%{http_code}\n" \
 若 Release 工作流失败或产物缺失（例如误建过同名 Release），先保留失败的 tag、Release、
 Actions 日志和资产现场，确认失败原因。不要删除或重指向已推送的 tag，也不要尝试覆盖已有
 Release；启用 immutable releases 后，这些操作本应被拒绝。修复代码、重新通过同 SHA 的
-质量与 VM 门禁，再取得新版本授权并使用尚未占用的版本。以下 `v0.1.11`
-仅作为相邻 patch 的文档示例；执行前必须再次确认该 tag 仍未占用：
+质量与 VM 门禁，再取得新版本授权并使用尚未占用的版本。以下命令要求执行者先填入
+已授权且实时查重的新版本；不得复用任何历史 tag：
 
 ```bash
 # 在新版本代码已合并到 main，且完成全部发布门禁后执行。
-VERSION=v0.1.11
+VERSION="${NEW_VERSION:?先设置已授权且未占用的 NEW_VERSION}"
 git fetch --tags origin || exit 1
 if git show-ref --verify --quiet "refs/tags/${VERSION}"; then
   echo "版本号已经使用：${VERSION}" >&2

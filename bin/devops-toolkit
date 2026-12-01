@@ -21,6 +21,8 @@ from pathlib import Path
 from typing import Any, Callable, Iterator
 
 
+sys.dont_write_bytecode = True
+
 ROOT_DIR = Path(__file__).resolve().parent.parent
 ANSIBLE_DIR = ROOT_DIR / "ansible"
 USERNAME_RE = re.compile(r"^[a-z_][a-z0-9_-]*[$]?$")
@@ -871,8 +873,13 @@ def run_wizard() -> int:
 
 def print_help() -> None:
     print(
-        "用法：devops-toolkit [--help|--version|--capabilities-json|doctor [选项]]\n\n"
+        "用法：devops-toolkit [--help|--version|--capabilities-json|doctor [选项]]\n"
+        "       devops-toolkit versions\n"
+        "       devops-toolkit verify [VERSION]\n"
+        "       devops-toolkit update [VERSION]\n"
+        "       devops-toolkit rollback VERSION\n\n"
         "交互选择 WSL2、Ubuntu 或 user-only 模式、认证方式和安装组件。\n"
+        "versions/verify 只读；update 复用当前已安装 installer；rollback 先验证再原子切换。\n"
         "敏感变量只写入权限为 0600 的临时文件，并在执行结束后删除。\n"
         "成功后仅在 ~/.config/devops-toolkit 中保存非敏感的向导默认值。"
     )
@@ -885,6 +892,17 @@ def main() -> int:
                 str(ROOT_DIR / "bin/devops-toolkit-doctor"),
                 [str(ROOT_DIR / "bin/devops-toolkit-doctor"), *sys.argv[2:]],
             )
+        lifecycle_commands = {"versions", "verify", "update", "rollback"}
+        lifecycle_invocation = sys.argv[1] in lifecycle_commands or (
+            sys.argv[1] in {"--install-base", "--bin-dir"}
+            and any(argument in lifecycle_commands for argument in sys.argv[2:])
+        )
+        if lifecycle_invocation:
+            lifecycle = ROOT_DIR / "bin" / "devops-toolkit-lifecycle"
+            if not lifecycle.is_file():
+                print("错误：当前 Release 缺少生命周期管理模块；请重新安装。", file=sys.stderr)
+                return 1
+            os.execv(str(lifecycle), [str(lifecycle), *sys.argv[1:]])
         if sys.argv[1] in {"-h", "--help"}:
             print_help()
             return 0

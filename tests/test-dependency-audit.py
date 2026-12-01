@@ -41,6 +41,7 @@ _ORIG_QUERY_OSV = da.query_osv
 _ORIG_COLLECT_PACKAGE = da.collect_package_refs
 _ORIG_COLLECT_COMMIT = da.collect_commit_refs
 _ORIG_COLLECT_UNCHECKED = da.collect_unchecked
+_ORIG_COLLECT_GO_TOOL_FAILURES = da.collect_go_tool_failures
 
 
 def make_http_sequence(pages):
@@ -90,12 +91,14 @@ def test_collect_package_refs_real_root() -> None:
     assert "ruff" in by_name
     assert "shellcheck-py" in by_name
     assert by_name["ansible-core"].version == "2.21.4"
+    assert by_name["pip"].version == "26.3"
+    assert by_name["pip"].label == "install.sh:RUNTIME_PIP_VERSION"
     assert by_name["uv"].version
     assert sum(1 for ref in refs if ref.name == "ansible-core") == 1
 
     assert "stdlib" in by_name
     assert by_name["stdlib"].ecosystem == "Go"
-    assert by_name["stdlib"].version == "1.27.3"
+    assert by_name["stdlib"].version == "1.27.4"
 
     assert "https://github.com/nodejs/node.git" in by_name
     assert by_name["https://github.com/nodejs/node.git"].ecosystem == "GIT"
@@ -136,6 +139,131 @@ def _write_minimal_root(
         '{"collections": []}', encoding="utf-8"
     )
     return tmp_path
+
+
+def _runtime_payload(packages=None) -> dict:
+    return {
+        "implementation": "CPython",
+        "python_version": "3.12.9",
+        "os": "Linux",
+        "platform": "linux",
+        "machine": "x86_64",
+        "virtual_environment": True,
+        "packages": packages
+        if packages is not None
+        else [
+            {"name": "ansible_core", "version": "2.21.4"},
+            {"name": "resolvelib", "version": "1.2.1"},
+        ],
+    }
+
+
+def _write_fake_runtime(path: Path, payload: dict) -> None:
+    path.write_text(
+        "#!/bin/sh\nprintf '%s\\n' '"
+        + json.dumps(payload, separators=(",", ":")).replace("'", "'\\''")
+        + "'\n",
+        encoding="utf-8",
+    )
+    path.chmod(0o755)
+
+
+def test_parse_runtime_probe_includes_transitive_exact_snapshot() -> None:
+    snapshot = da.parse_runtime_probe(
+        _runtime_payload(),
+        ["ansible-core==2.21.4"],
+    )
+    assert snapshot.ok is True
+    assert snapshot.python_version == "3.12.9"
+    assert [(item.name, item.version) for item in snapshot.distributions] == [
+        ("ansible-core", "2.21.4"),
+        ("resolvelib", "1.2.1"),
+    ]
+
+
+def test_parse_runtime_probe_fails_closed_on_invalid_and_missing() -> None:
+    snapshot = da.parse_runtime_probe(
+        _runtime_payload(
+            [
+                {"name": "ansible-core", "version": ">=2"},
+                {"name": "ansible_core", "version": "2.21.4"},
+                {"name": "requests", "version": "2.32.3"},
+                {"name": "requests", "version": "2.32.3"},
+            ]
+        ),
+        ["ansible-core==2.21.5", "urllib3>=2", "setuptools==1.0"],
+    )
+    assert snapshot.ok is False
+    joined = " ".join(snapshot.errors)
+    assert "版本无效" in joined
+    assert "重复出现" in joined
+    assert "缺少期望坐标" in joined
+    assert "坐标不匹配" in joined
+    assert "不是精确" in joined
+
+
+def test_parse_runtime_probe_rejects_non_venv() -> None:
+    payload = _runtime_payload()
+    payload["virtual_environment"] = False
+    snapshot = da.parse_runtime_probe(payload, ["ansible-core==2.21.4"])
+    assert snapshot.ok is False
+    assert snapshot.virtual_environment is False
+    assert "不能标记为隔离 runtime" in " ".join(snapshot.errors)
+
+
+def test_collect_runtime_snapshot_reads_target_interpreter() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        interpreter = Path(tmp) / "runtime-python"
+        _write_fake_runtime(interpreter, _runtime_payload())
+        snapshot = da.collect_runtime_snapshot(
+            interpreter,
+            ["ansible-core==2.21.4"],
+        )
+    assert snapshot.ok is True
+    assert [item.name for item in snapshot.distributions] == [
+        "ansible-core",
+        "resolvelib",
+    ]
+
+
+def test_collect_runtime_snapshot_invalid_output_fails_closed() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        interpreter = Path(tmp) / "runtime-python"
+        interpreter.write_text("#!/bin/sh\nprintf '%s\\n' 'not-json'\n", encoding="utf-8")
+        interpreter.chmod(0o755)
+        snapshot = da.collect_runtime_snapshot(interpreter)
+    assert snapshot.ok is False
+    assert "不是合法 UTF-8 JSON" in " ".join(snapshot.errors)
+
+
+def test_cyclonedx_inventory_is_explicit_runtime_snapshot() -> None:
+    snapshot = da.parse_runtime_probe(_runtime_payload(), ["ansible-core==2.21.4"])
+    inventory = da.build_cyclonedx_inventory(snapshot)
+    assert inventory["bomFormat"] == "CycloneDX"
+    assert inventory["specVersion"] == "1.5"
+    assert {component["name"] for component in inventory["components"]} == {
+        "ansible-core",
+        "resolvelib",
+    }
+    properties = {
+        item["name"]: item["value"] for item in inventory["metadata"]["properties"]
+    }
+    assert properties["devopstoolkit:dependency-scope"] == (
+        "one-actual-isolated-python-runtime-snapshot"
+    )
+    assert properties["devopstoolkit:coverage-limit"] == (
+        "this-python-os-machine-snapshot-only-not-all-platforms"
+    )
+    assert properties["devopstoolkit:python-implementation"] == "CPython"
+    assert properties["devopstoolkit:python-version"] == "3.12.9"
+    assert properties["devopstoolkit:os"] == "Linux"
+    assert properties["devopstoolkit:platform"] == "linux"
+    assert properties["devopstoolkit:machine"] == "x86_64"
+    assert properties["devopstoolkit:virtual-environment"] == "true"
+    assert properties["devopstoolkit:snapshot-status"] == "complete"
+    assert inventory["dependencies"][0]["dependsOn"] == [
+        "pkg:pypi/ansible-core@2.21.4"
+    ]
 
 
 def test_collect_package_refs_non_semver_unmapped() -> None:
@@ -538,7 +666,7 @@ def test_build_security_report_incomplete() -> None:
 def test_build_security_report_distinct_counting() -> None:
     da.collect_package_refs = lambda root: [da.PackageRef("uv", "uv", "0.9.18")]
     da.collect_commit_refs = lambda root: [da.CommitRef("nvm (nvm-sh/nvm)", "a" * 40)]
-    da.collect_unchecked = lambda root: []
+    da.collect_unchecked = lambda root, runtime_snapshot: []
 
     def fake(query, label, *, timeout, max_pages, max_response_bytes):
         if "package" in query:
@@ -564,6 +692,185 @@ def test_build_security_report_distinct_counting() -> None:
     assert "去重后 1 个独立漏洞" in section
 
 
+def test_build_security_report_keeps_merged_package_labels_and_versions() -> None:
+    snapshot = da.parse_runtime_probe(
+        _runtime_payload(
+            [
+                {"name": "ansible-core", "version": "2.21.4"},
+                {"name": "pip", "version": "24.0"},
+                {"name": "resolvelib", "version": "1.2.1"},
+            ]
+        ),
+        [],
+    )
+    source_refs = [
+        da.PackageRef("source:go-stdlib", "stdlib", "1.27.3", "Go"),
+        da.PackageRef("source:pip", "pip", "24.0"),
+        da.PackageRef("requirements-dev.txt:resolvelib", "resolvelib", "1.2.1"),
+    ]
+    merged = da._merge_package_refs(source_refs + da.runtime_package_refs(snapshot))
+    assert [
+        (ref.ecosystem, ref.name, ref.version, ref.label) for ref in merged
+    ] == [
+        ("Go", "stdlib", "1.27.3", "source:go-stdlib"),
+        ("PyPI", "ansible-core", "2.21.4", "runtime:ansible-core"),
+        ("PyPI", "pip", "24.0", "runtime:pip + source:pip"),
+        (
+            "PyPI",
+            "resolvelib",
+            "1.2.1",
+            "requirements-dev.txt:resolvelib + runtime:resolvelib",
+        ),
+    ]
+
+    da.collect_package_refs = lambda root: source_refs
+    da.collect_commit_refs = lambda root: []
+    da.collect_unchecked = lambda root, runtime_snapshot: []
+    da.collect_go_tool_failures = lambda root: []
+    calls: dict[tuple[str, str, str], str] = {}
+
+    def fake(query, label, *, timeout, max_pages, max_response_bytes):
+        package = query["package"]
+        key = (package["ecosystem"], package["name"], query["version"])
+        calls[key] = label
+        if key == ("Go", "stdlib", "1.27.3"):
+            return [{"id": "GO-2026-1", "summary": "Go standard library issue"}]
+        if key == ("PyPI", "pip", "24.0"):
+            return [{"id": "PYSEC-2026-1", "summary": "pip issue"}]
+        return []
+
+    da.query_osv = fake
+    try:
+        section, has_issues = build_security_report(
+            ROOT,
+            timeout=5,
+            max_pages=5,
+            max_response_bytes=100_000,
+            runtime_snapshot=snapshot,
+        )
+    finally:
+        da.query_osv = _ORIG_QUERY_OSV
+        da.collect_package_refs = _ORIG_COLLECT_PACKAGE
+        da.collect_commit_refs = _ORIG_COLLECT_COMMIT
+        da.collect_unchecked = _ORIG_COLLECT_UNCHECKED
+        da.collect_go_tool_failures = _ORIG_COLLECT_GO_TOOL_FAILURES
+
+    assert has_issues is True
+    assert calls == {
+        ("Go", "stdlib", "1.27.3"): "source:go-stdlib",
+        ("PyPI", "ansible-core", "2.21.4"): "runtime:ansible-core",
+        ("PyPI", "pip", "24.0"): "runtime:pip + source:pip",
+        (
+            "PyPI",
+            "resolvelib",
+            "1.2.1",
+        ): "requirements-dev.txt:resolvelib + runtime:resolvelib",
+    }
+    assert "2 个受影响目标" in section
+    assert (
+        "| `source:go-stdlib` | `1.27.3` | 发现 1 条漏洞记录："
+        "`GO-2026-1` — Go standard library issue |"
+    ) in section
+    assert (
+        "| `runtime:pip + source:pip` | `24.0` | 发现 1 条漏洞记录："
+        "`PYSEC-2026-1` — pip issue |"
+    ) in section
+    assert (
+        "| `requirements-dev.txt:resolvelib + runtime:resolvelib` | `1.2.1` | "
+        "OSV 未记录已知漏洞 |"
+    ) in section
+    assert "| `runtime:resolvelib` | `1.27.3` |" not in section
+    assert "| `runtime:resolvelib` | `24.0` |" not in section
+
+
+def test_build_security_report_queries_runtime_snapshot_once() -> None:
+    snapshot = da.parse_runtime_probe(
+        _runtime_payload(
+            [
+                {"name": "ansible-core", "version": "2.21.4"},
+                {"name": "requests", "version": "2.32.3"},
+            ]
+        ),
+        ["ansible-core==2.21.4"],
+    )
+    da.collect_package_refs = lambda root: [
+        da.PackageRef("source:ansible-core", "ansible-core", "2.21.4"),
+        da.PackageRef("source:requests", "requests", "2.32.3"),
+    ]
+    da.collect_commit_refs = lambda root: []
+    da.collect_unchecked = lambda root, runtime_snapshot: []
+    da.collect_go_tool_failures = lambda root: []
+    queries: list[dict] = []
+
+    def fake(query, label, *, timeout, max_pages, max_response_bytes):
+        queries.append(query)
+        return []
+
+    da.query_osv = fake
+    try:
+        section, has_issues = build_security_report(
+            ROOT,
+            timeout=5,
+            max_pages=5,
+            max_response_bytes=100_000,
+            runtime_snapshot=snapshot,
+        )
+    finally:
+        da.query_osv = _ORIG_QUERY_OSV
+        da.collect_package_refs = _ORIG_COLLECT_PACKAGE
+        da.collect_commit_refs = _ORIG_COLLECT_COMMIT
+        da.collect_unchecked = _ORIG_COLLECT_UNCHECKED
+        da.collect_go_tool_failures = _ORIG_COLLECT_GO_TOOL_FAILURES
+    assert has_issues is False
+    assert len(queries) == 2
+    assert "runtime:requests" in section
+
+
+def test_build_security_report_queries_fixed_go_and_pip_candidates() -> None:
+    source_refs = [
+        da.PackageRef("source:go-stdlib", "stdlib", "1.27.4", "Go"),
+        da.PackageRef("install.sh:RUNTIME_PIP_VERSION", "pip", "26.3"),
+    ]
+    da.collect_package_refs = lambda root: source_refs
+    da.collect_commit_refs = lambda root: []
+    da.collect_unchecked = lambda root, runtime_snapshot: []
+    da.collect_go_tool_failures = lambda root: []
+    calls: list[tuple[tuple[str, str, str], str]] = []
+
+    def fake(query, label, *, timeout, max_pages, max_response_bytes):
+        package = query["package"]
+        calls.append(
+            ((package["ecosystem"], package["name"], query["version"]), label)
+        )
+        return []
+
+    da.query_osv = fake
+    try:
+        section, has_issues = build_security_report(
+            ROOT,
+            timeout=5,
+            max_pages=5,
+            max_response_bytes=100_000,
+        )
+    finally:
+        da.query_osv = _ORIG_QUERY_OSV
+        da.collect_package_refs = _ORIG_COLLECT_PACKAGE
+        da.collect_commit_refs = _ORIG_COLLECT_COMMIT
+        da.collect_unchecked = _ORIG_COLLECT_UNCHECKED
+        da.collect_go_tool_failures = _ORIG_COLLECT_GO_TOOL_FAILURES
+
+    assert has_issues is False
+    assert calls == [
+        (("Go", "stdlib", "1.27.4"), "source:go-stdlib"),
+        (("PyPI", "pip", "26.3"), "install.sh:RUNTIME_PIP_VERSION"),
+    ]
+    assert "| `source:go-stdlib` | `1.27.4` | OSV 未记录已知漏洞 |" in section
+    assert (
+        "| `install.sh:RUNTIME_PIP_VERSION` | `26.3` | OSV 未记录已知漏洞 |"
+        in section
+    )
+
+
 def test_main_offline_default_no_network() -> None:
     called: list[bool] = []
 
@@ -587,6 +894,122 @@ def test_main_offline_default_no_network() -> None:
         text = out.read_text(encoding="utf-8")
         assert "月度依赖审计" in text
         assert "已知漏洞查询" not in text
+
+
+def test_main_runtime_failure_retains_markdown_and_inventory() -> None:
+    with tempfile.TemporaryDirectory() as tmpdir:
+        out = Path(tmpdir) / "report.md"
+        inventory = Path(tmpdir) / "runtime.cdx.json"
+        da._http_post = lambda *args, **kwargs: b'{"vulns": []}'
+        saved_argv = sys.argv
+        try:
+            sys.argv = [
+                "dependency-audit.py",
+                "--check-security",
+                "--runtime-python",
+                str(Path(tmpdir) / "missing-python"),
+                "--runtime-expect",
+                "ansible-core==2.21.4",
+                "--runtime-inventory",
+                str(inventory),
+                "--output",
+                str(out),
+            ]
+            rc = main()
+        finally:
+            sys.argv = saved_argv
+            da._http_post = _ORIG_HTTP_POST
+        assert rc == 1
+        text = out.read_text(encoding="utf-8")
+        assert "未完成" in text
+        assert "python-runtime" in text
+        assert "存在已知漏洞或未完成" in text
+        data = json.loads(inventory.read_text(encoding="utf-8"))
+        properties = {
+            item["name"]: item["value"] for item in data["metadata"]["properties"]
+        }
+        assert properties["devopstoolkit:snapshot-status"] == "incomplete"
+
+
+def test_main_runtime_security_audit_closed_loop() -> None:
+    with tempfile.TemporaryDirectory() as tmpdir:
+        interpreter = Path(tmpdir) / "runtime-python"
+        _write_fake_runtime(interpreter, _runtime_payload())
+        out = Path(tmpdir) / "report.md"
+        inventory = Path(tmpdir) / "runtime.cdx.json"
+        da._http_post = lambda *args, **kwargs: b'{"vulns": []}'
+        saved_argv = sys.argv
+        try:
+            sys.argv = [
+                "dependency-audit.py",
+                "--check-security",
+                "--runtime-python",
+                str(interpreter),
+                "--runtime-expect",
+                "ansible-core==2.21.4",
+                "--runtime-inventory",
+                str(inventory),
+                "--output",
+                str(out),
+            ]
+            rc = main()
+        finally:
+            sys.argv = saved_argv
+            da._http_post = _ORIG_HTTP_POST
+        assert rc == 0
+        text = out.read_text(encoding="utf-8")
+        assert "Python runtime 快照" in text
+        assert "不代表所有平台" in text
+        assert "`Linux` / `linux` / `x86_64`" in text
+        assert "`runtime.cdx.json`" in text
+        assert str(inventory) not in text
+        assert "resolvelib" in text
+        assert "runtime:resolvelib" in text
+        data = json.loads(inventory.read_text(encoding="utf-8"))
+        assert {item["name"] for item in data["components"]} == {
+            "ansible-core",
+            "resolvelib",
+        }
+
+
+def test_main_source_failure_retains_markdown_and_inventory() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        root = _copy_root(Path(tmp))
+        installer_path = root / "install.sh"
+        installer = installer_path.read_text(encoding="utf-8")
+        installer_path.write_text(
+            installer.replace(
+                'readonly RUNTIME_PIP_VERSION="26.3"\n',
+                "",
+            ),
+            encoding="utf-8",
+        )
+        runtime_python = root / "runtime-python"
+        _write_fake_runtime(runtime_python, _runtime_payload())
+        out = root / "report.md"
+        inventory = root / "runtime.cdx.json"
+        saved_argv = sys.argv
+        try:
+            sys.argv = [
+                "dependency-audit.py",
+                "--root",
+                str(root),
+                "--runtime-python",
+                str(runtime_python),
+                "--runtime-inventory",
+                str(inventory),
+                "--output",
+                str(out),
+            ]
+            rc = main()
+        finally:
+            sys.argv = saved_argv
+        assert rc == 1
+        text = out.read_text(encoding="utf-8")
+        assert "源码声明检查失败" in text
+        assert "RUNTIME_PIP_VERSION" in text
+        assert "Python runtime 快照" in text
+        assert inventory.is_file()
 
 
 def _run_main_with_http(out: Path, http_post) -> int:
@@ -725,6 +1148,48 @@ def test_main_go_tool_baseline_17_ok() -> None:
     assert rc == 0
 
 
+def test_main_ansible_core_source_drift_nonzero() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        root = _copy_root(Path(tmp))
+        reqs_path = root / "requirements-dev.txt"
+        reqs = reqs_path.read_text(encoding="utf-8")
+        reqs_path.write_text(reqs.replace("ansible-core==2.21.4", "ansible-core==2.21.3"), encoding="utf-8")
+        rc = _main_rc_for_root(root)
+    assert rc == 1
+
+
+def test_main_runtime_pip_source_drift_nonzero() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        root = _copy_root(Path(tmp))
+        installer_path = root / "install.sh"
+        installer = installer_path.read_text(encoding="utf-8")
+        installer_path.write_text(
+            installer.replace(
+                'readonly RUNTIME_PIP_VERSION="26.3"',
+                'readonly RUNTIME_PIP_VERSION="26.2"',
+            ),
+            encoding="utf-8",
+        )
+        rc = _main_rc_for_root(root)
+    assert rc == 1
+
+
+def test_main_runtime_pip_workflow_hash_check_drift_nonzero() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        root = _copy_root(Path(tmp))
+        workflow_path = root / ".github/workflows/dependency-audit.yml"
+        workflow = workflow_path.read_text(encoding="utf-8")
+        workflow_path.write_text(
+            workflow.replace(
+                'if [[ "${actual_sha256}" != "${runtime_pip_wheel_sha256}" ]]; then',
+                'if [[ "${actual_sha256}" == "__skip_verification__" ]]; then',
+            ),
+            encoding="utf-8",
+        )
+        rc = _main_rc_for_root(root)
+    assert rc == 1
+
+
 def test_main_go_tool_drift_nonzero() -> None:
     cases = {
         "non-exact": "# go-tool actionlint latest\n# go-tool gitleaks 8.24.3\n",
@@ -772,6 +1237,34 @@ def test_copy_root_whitelist_only() -> None:
         assert (root / "requirements-dev.txt").exists()
 
 
+def test_dependency_audit_workflow_retains_runtime_evidence() -> None:
+    workflow = (ROOT / ".github/workflows/dependency-audit.yml").read_text(encoding="utf-8")
+    assert "permissions:\n  contents: read" in workflow
+    assert "actions/setup-python@e797f83bcb11b83ae66e0230d6156d7c80228e7c" in workflow
+    assert '          - "3.12"\n          - "3.13"\n          - "3.14"' in workflow
+    assert "python3 -m venv --without-pip" in workflow
+    for constant in (
+        "RUNTIME_PIP_VERSION",
+        "RUNTIME_PIP_WHEEL_URL",
+        "RUNTIME_PIP_WHEEL_SHA256",
+    ):
+        assert constant in workflow
+    assert "actual_sha256=\"$(sha256sum \"${pip_wheel}\"" in workflow
+    assert "runpy.run_module(\"pip.__main__\"" in workflow
+    assert '--runtime-expect "pip==${runtime_pip_version}"' in workflow
+    assert "--only-binary=:all:" in workflow
+    assert '[[ ! "${core_version}" =~ ^[0-9]+\\.[0-9]+\\.[0-9]+$ ]]' in workflow
+    assert "--runtime-python" in workflow
+    assert '--runtime-expect "ansible-core==${core_version}"' in workflow
+    assert "--runtime-inventory dependency-audit-runtime.cdx.json" in workflow
+    assert "dependency-audit.md\n            dependency-audit-runtime.cdx.json" in workflow
+    assert "continue-on-error: true" in workflow
+    assert 'runtime_python="${runtime_dir}-unavailable-${GITHUB_RUN_ATTEMPT}' in workflow
+    assert "强制以不可用解释器生成 incomplete 工件" in workflow
+    assert "pip install --upgrade" not in workflow
+    assert "gh pr create" not in workflow
+
+
 def test_main_go_tool_reference_drift_nonzero() -> None:
     cases = {
         "version-binding": ("read_go_pin actionlint", "read_go_pin gitleaks"),
@@ -815,6 +1308,12 @@ if __name__ == "__main__":
     test_distinct_vulns_union()
     test_collect_package_refs_real_root()
     test_collect_commit_refs_real_root()
+    test_parse_runtime_probe_includes_transitive_exact_snapshot()
+    test_parse_runtime_probe_fails_closed_on_invalid_and_missing()
+    test_parse_runtime_probe_rejects_non_venv()
+    test_collect_runtime_snapshot_reads_target_interpreter()
+    test_collect_runtime_snapshot_invalid_output_fails_closed()
+    test_cyclonedx_inventory_is_explicit_runtime_snapshot()
     test_split_vulns_withdrawn()
     test_query_osv_no_vulns()
     test_query_osv_pagination()
@@ -837,16 +1336,26 @@ if __name__ == "__main__":
     test_build_security_report_withdrawn_only()
     test_build_security_report_incomplete()
     test_build_security_report_distinct_counting()
+    test_build_security_report_keeps_merged_package_labels_and_versions()
+    test_build_security_report_queries_runtime_snapshot_once()
+    test_build_security_report_queries_fixed_go_and_pip_candidates()
     test_main_offline_default_no_network()
+    test_main_runtime_failure_retains_markdown_and_inventory()
+    test_main_runtime_security_audit_closed_loop()
+    test_main_source_failure_retains_markdown_and_inventory()
     test_main_check_security_clean()
     test_main_check_security_found_nonzero_report_retained()
     test_main_check_security_incomplete_nonzero_report_retained()
     test_main_check_security_error_object_nonzero_report_retained()
     test_main_check_security_unknown_field_nonzero_report_retained()
     test_main_go_tool_baseline_17_ok()
+    test_main_ansible_core_source_drift_nonzero()
+    test_main_runtime_pip_source_drift_nonzero()
+    test_main_runtime_pip_workflow_hash_check_drift_nonzero()
     test_main_go_tool_drift_nonzero()
     test_main_go_tool_module_drift_nonzero()
     test_copy_root_whitelist_only()
+    test_dependency_audit_workflow_retains_runtime_evidence()
     test_main_go_tool_reference_drift_nonzero()
     test_main_go_tool_comment_install_ignored_nonzero()
     print("Dependency audit unit tests passed.")
