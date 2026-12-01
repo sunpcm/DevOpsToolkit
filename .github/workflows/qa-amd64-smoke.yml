@@ -1,0 +1,247 @@
+name: One-off native AMD64 VM supplemental QA
+
+on:
+  push:
+    branches:
+      - codex/qa-amd64-20261201
+
+permissions:
+  contents: read
+
+jobs:
+  native-amd64:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      RELEASE_SHA: 549d06a247e8aed13fa992e69faca4bee4ad425b
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Initialize bounded evidence
+        run: |
+          umask 077
+          export EVIDENCE="$RUNNER_TEMP/amd64-evidence" TMPDIR="$RUNNER_TEMP/amd64-private"
+          printf 'EVIDENCE=%s\nTMPDIR=%s\n' "$EVIDENCE" "$TMPDIR" >> "$GITHUB_ENV"
+          mkdir -p "$EVIDENCE" "$TMPDIR"
+          printf 'scope=normal-bootstrap-and-idempotence\nformal_release_gate=false\ntest_faults=0\n' > "$EVIDENCE/scope.txt"
+          printf 'stage=initialization\n' > "$EVIDENCE/stage.txt"
+          [[ "$RELEASE_SHA" =~ ^[0-9a-f]{40}$ ]]
+
+      - name: Checkout exact release source (not QA branch)
+        uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8
+        with:
+          ref: ${{ env.RELEASE_SHA }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Confirm source, native architecture and host prerequisites
+        run: |
+          echo stage=host-preflight > "$EVIDENCE/stage.txt"
+          [[ "$(git rev-parse HEAD)" == "$RELEASE_SHA" ]]
+          [[ -z "$(git status --porcelain)" ]]
+          {
+            printf 'source_sha=%s\nsource_dirty=false\n' "$RELEASE_SHA"
+            printf 'host_arch=%s\ndpkg_arch=%s\n' "$(uname -m)" "$(dpkg --print-architecture)"
+            printf 'available_memory_kib=%s\n' "$(awk '/^MemAvailable:/ {print $2}' /proc/meminfo)"
+          } > "$EVIDENCE/host.txt"
+          [[ "$(uname -m)" == x86_64 && "$(dpkg --print-architecture)" == amd64 ]]
+          sudo -n true
+          test -c /dev/kvm
+          sudo -n test -r /dev/kvm
+          sudo -n test -w /dev/kvm
+          echo kvm_device=present-root-readable-writable >> "$EVIDENCE/host.txt"
+          # QEMU guest disks are thin-provisioned in typical Multipass setups.
+          # Require 12 GiB initial physical headroom; this does not guarantee
+          # sufficient space for 30 GiB logical capacity. No host cache deletion.
+          free_kib="$(df -Pk /var/snap | awk 'END {print $4}')" || exit 1
+          printf 'preinstall_free_kib=%s\n' "$free_kib" >> "$EVIDENCE/host.txt"
+          [[ "$free_kib" =~ ^[0-9]+$ && "$free_kib" -ge 12582912 ]]
+          [[ "$(awk '/^MemAvailable:/ {print $2}' /proc/meminfo)" -ge 7340032 ]]
+
+      - name: Install ephemeral runner prerequisites and Multipass
+        run: |
+          echo stage=multipass-install > "$EVIDENCE/stage.txt"
+          # Redirections intentionally belong to the unprivileged runner.
+          # shellcheck disable=SC2024
+          sudo -n apt-get update > "$TMPDIR/apt.log" 2>&1
+          # shellcheck disable=SC2024
+          sudo -n apt-get install -y snapd python3-venv openssh-client > "$TMPDIR/apt-install.log" 2>&1
+          sudo -n systemctl start snapd.socket
+          timeout 180 sudo -n snap wait system seed.loaded
+          # shellcheck disable=SC2024
+          timeout 300 sudo -n snap install multipass --channel=latest/stable > "$TMPDIR/snap-install.log" 2>&1
+          # Check the actual snap plug; connect only if this plug exists and is disconnected.
+          # shellcheck disable=SC2024
+          sudo -n snap connections multipass > "$TMPDIR/snap-connections.txt"
+          if awk '$1 == "kvm" && $2 == "multipass:kvm" && $3 == "-" {found=1} END {exit !found}' "$TMPDIR/snap-connections.txt"; then
+            sudo -n snap connect multipass:kvm
+          fi
+          # shellcheck disable=SC2024
+          sudo -n snap connections multipass > "$TMPDIR/snap-connections.txt"
+          awk '$1 == "kvm" && $2 == "multipass:kvm" && $3 != "-" {ok=1} END {exit !ok}' "$TMPDIR/snap-connections.txt"
+          echo kvm_snap_connection=connected >> "$EVIDENCE/host.txt"
+          echo /snap/bin >> "$GITHUB_PATH"
+
+      - name: Require working unprivileged Multipass client and QEMU backend
+        run: |
+          echo stage=multipass-preflight > "$EVIDENCE/stage.txt"
+          ready=false
+          for _ in {1..12}; do
+            if timeout 15 multipass list --format json > "$TMPDIR/instances.json" 2>"$TMPDIR/socket-error.log"; then
+              ready=true
+              break
+            fi
+            sleep 5
+          done
+          [[ "$ready" == true ]]
+          echo multipass_socket=usable-without-sudo >> "$EVIDENCE/host.txt"
+          # No sudo wrapper, socket chmod, group ACL modification or fallback to containers.
+          [[ "$(timeout 20 multipass get local.driver)" == qemu ]]
+          echo multipass_driver=qemu >> "$EVIDENCE/host.txt"
+          python3 -c 'import json,sys; assert json.load(open(sys.argv[1]))["list"] == []' "$TMPDIR/instances.json"
+          # Recheck the actual snap data volume after installation.
+          free_kib="$(df -Pk /var/snap/multipass/common | awk 'END {print $4}')"
+          printf 'vm_storage_free_kib=%s\n' "$free_kib" >> "$EVIDENCE/host.txt"
+          [[ "$free_kib" =~ ^[0-9]+$ && "$free_kib" -ge 12582912 ]]
+          timeout 30 multipass version > "$TMPDIR/multipass-version.txt" 2>&1
+          awk '/^multipass(d)?[[:space:]]+[0-9]+\.[0-9]+/ && NF == 2 {print $1 "=" $2}' "$TMPDIR/multipass-version.txt" >> "$EVIDENCE/host.txt"
+
+      - name: Prepare pinned controller runtime and locked collections
+        run: |
+          echo stage=controller-bootstrap > "$EVIDENCE/stage.txt"
+          export DEVOPS_TOOLKIT_VERIFY_DEV_STATE_DIR="$TMPDIR/controller"
+          ./scripts/verify-dev.sh --bootstrap --ansible-only --python /usr/bin/python3 > "$TMPDIR/controller.log" 2>&1
+          echo "$TMPDIR/controller/venv/bin" >> "$GITHUB_PATH"
+          echo "ANSIBLE_COLLECTIONS_PATH=$TMPDIR/controller/collections" >> "$GITHUB_ENV"
+          [[ "$(git rev-parse HEAD)" == "$RELEASE_SHA" ]]
+          [[ -z "$(git status --porcelain)" ]]
+
+      - name: Run real Ubuntu 22.04 and 24.04 native VM smoke
+        id: smoke
+        timeout-minutes: 60
+        run: |
+          echo stage=smoke > "$EVIDENCE/stage.txt"
+          [[ "$(git rev-parse HEAD)" == "$RELEASE_SHA" ]]
+          [[ -z "$(git status --porcelain)" ]]
+          unset MULTIPASS_TEST_PROXY MULTIPASS_TEST_HOSTS DEVOPS_TOOLKIT_UV_RELEASE_BASE_URL
+          # Leave raw output and generated keys in private runner temp, never upload.
+          set +e
+          ./tests/multipass-smoke.sh run --with-uv --report "$TMPDIR/smoke.report" > "$TMPDIR/smoke.log" 2>&1
+          status=$?
+          set -e
+          printf 'smoke_exit=%s\n' "$status" > "$EVIDENCE/smoke-exit.txt"
+          exit "$status"
+
+      - name: Collect only allowlisted machine evidence and verify supplemental scope
+        if: always()
+        run: |
+          python3 - <<'PY'
+          import os, pathlib, re, json
+          p = pathlib.Path(os.environ["TMPDIR"])
+          out = pathlib.Path(os.environ["EVIDENCE"])
+          out.mkdir(exist_ok=True)
+          report = p / "smoke.report"
+          if not report.exists():
+              (out / "supplemental-result.txt").write_text("result=not-verified\nreason=no-smoke-report\n")
+              raise SystemExit(1)
+          instance = r"devops-toolkit-(?:2204|2404)-test-[0-9]{14}-[0-9]+"
+          patterns = {
+              "schema": r"2", "result": r"running|passed|failed",
+              "source_sha": r"[0-9a-f]{40}|unknown",
+              "source_dirty": r"true|false|unknown",
+              "started_at": r"[0-9TZ:-]+", "finished_at": r"[0-9TZ:-]+",
+              "ansible_core": r"[0-9.]+|unknown", "host_system": r"Linux|Darwin|unknown",
+              "host_arch": r"x86_64|amd64|aarch64|arm64|unknown",
+              "ubuntu_images": r"22\.04,24\.04",
+              "instances": rf"(?:{instance})(?:,{instance})*|unknown",
+              "guest_architectures": rf"(?:{instance}=(?:x86_64|amd64|aarch64|arm64))(?:,{instance}=(?:x86_64|amd64|aarch64|arm64))*|unknown",
+              "managed_ssh_port": r"[0-9]+", "test_uv": r"[01]", "test_faults": r"[01]",
+              "test_hosts": r"", "last_stage": rf"(?:{instance}:)?[a-z0-9-]+",
+              "cleanup_status": r"passed|failed|pending|not-owned|skipped-by-request",
+          }
+          fields = {}
+          malformed = False
+          for line in report.read_text().splitlines():
+              key, sep, value = line.partition("=")
+              if not sep or key in fields or key not in patterns or not re.fullmatch(patterns[key], value):
+                  malformed = True
+                  continue
+              fields[key] = value
+          (out / "smoke.report").write_text("".join(f"{k}={v}\n" for k,v in fields.items()))
+          # Parse only counters, never hostnames, IPs, task output or key material.
+          rows = []
+          phase = None
+          log = p / "smoke.log"
+          if log.exists():
+              for line in log.read_text(errors="replace").splitlines():
+                  match = re.fullmatch(rf"==> ({instance}): 第二次配置（幂等性）", line)
+                  if match:
+                      phase = match[1]
+                  if phase:
+                      match = re.search(r"\bchanged=(\d+)\s+unreachable=(\d+)\s+failed=(\d+)\s+skipped=(\d+)", line)
+                      if match:
+                          rows.append(dict(instance=phase, **dict(zip(("changed","unreachable","failed","skipped"), map(int,match.groups())))))
+                          phase = None
+          (out / "repeat-recaps.json").write_text(json.dumps(rows, indent=2)+"\n")
+          expected_names = fields.get("instances","").split(",")
+          guests = fields.get("guest_architectures","").split(",")
+          expected_guests = {f"{name}={arch}" for name in expected_names for arch in ("x86_64","amd64")}
+          checks = {
+              "report_complete": not malformed and set(fields) == set(patterns),
+              "source": fields.get("source_sha") == os.environ["RELEASE_SHA"] and fields.get("source_dirty") == "false",
+              "host": fields.get("host_system") == "Linux" and fields.get("host_arch") == "x86_64",
+              "guests": len(expected_names) == 2 and expected_names[0].startswith("devops-toolkit-2204-") and expected_names[1].startswith("devops-toolkit-2404-") and len(guests) == 2 and len({g.split("=")[0] for g in guests}) == 2 and set(guests) <= expected_guests,
+              "scope": fields.get("test_uv") == "1" and fields.get("test_faults") == "0",
+              "run": fields.get("result") == "passed" and fields.get("last_stage") == "complete",
+              "cleanup": fields.get("cleanup_status") == "passed",
+              "repeat": len(rows) == 2 and {r["instance"] for r in rows} == set(expected_names) and all(r["changed"] == r["unreachable"] == r["failed"] == 0 for r in rows),
+              "exit": (out / "smoke-exit.txt").exists() and (out / "smoke-exit.txt").read_text().strip() == "smoke_exit=0",
+          }
+          (out / "supplemental-result.txt").write_text(
+              f"result={'passed' if all(checks.values()) else 'not-verified'}\nformal_release_gate=false\n" +
+              "".join(f"{k}={str(v).lower()}\n" for k,v in checks.items()))
+          raise SystemExit(0 if all(checks.values()) else 1)
+          PY
+
+      - name: Remove only owned smoke guests left by interrupted run
+        if: always()
+        run: |
+          if [[ -f "$EVIDENCE/smoke.report" ]]; then
+            # No general purge; use only validated names from the original report.
+            names="$(sed -n 's/^instances=//p' "$EVIDENCE/smoke.report")"
+            if [[ "$names" =~ ^devops-toolkit-2204-test-[0-9]{14}-[0-9]+,devops-toolkit-2404-test-[0-9]{14}-[0-9]+$ ]]; then
+              IFS=, read -r first second <<< "$names"
+              cleanup=passed
+              for guest in "$first" "$second"; do
+                if timeout 20 multipass info "$guest" >/dev/null 2>&1; then
+                  timeout 60 multipass stop --force "$guest" > /dev/null 2>&1 || true
+                  timeout 60 multipass delete --purge "$guest" > /dev/null 2>&1 || cleanup=failed
+                fi
+              done
+              if ! timeout 20 multipass list --format json > "$TMPDIR/final-list.json" 2>/dev/null; then
+                cleanup=unverified
+              elif ! python3 -c 'import json,sys; assert not ({i["name"] for i in json.load(open(sys.argv[1]))["list"]} & set(sys.argv[2:]))' "$TMPDIR/final-list.json" "$first" "$second"; then
+                cleanup=failed
+              fi
+              printf 'fallback_cleanup=%s\n' "$cleanup" > "$EVIDENCE/cleanup.txt"
+              [[ "$cleanup" == passed ]]
+            fi
+          fi
+
+      - name: Upload supplemental evidence only
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: amd64-supplemental-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/amd64-evidence/scope.txt
+            ${{ runner.temp }}/amd64-evidence/stage.txt
+            ${{ runner.temp }}/amd64-evidence/host.txt
+            ${{ runner.temp }}/amd64-evidence/smoke-exit.txt
+            ${{ runner.temp }}/amd64-evidence/smoke.report
+            ${{ runner.temp }}/amd64-evidence/repeat-recaps.json
+            ${{ runner.temp }}/amd64-evidence/supplemental-result.txt
+            ${{ runner.temp }}/amd64-evidence/cleanup.txt
+          if-no-files-found: error
+          retention-days: 8
